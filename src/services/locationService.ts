@@ -79,9 +79,19 @@ export function isPlusCodeOrNoise(value?: string | null): boolean {
   const trimmed = value.trim();
   if (!trimmed) return true;
   if (PLUS_CODE_REGEX.test(trimmed)) return true;
-  if (/^(unnamed road|unnamed|unknown|null|undefined)$/i.test(trimmed)) return true;
+  if (/^(unnamed road|unnamed|unknown|null|undefined|near|opp|opposite|behind|beside|next to|adjacent|towards|road|street|lane)$/i.test(trimmed)) return true;
   // Pure numeric house/plot number alone is not helpful as a primary title
   if (/^\d+[a-z]?$/i.test(trimmed)) return true;
+  return false;
+}
+
+export function isGenericAddressTitle(value?: string | null): boolean {
+  if (!value) return true;
+  const trimmed = value.trim();
+  if (!trimmed || isPlusCodeOrNoise(trimmed)) return true;
+  if (/^(near|opp\.?|opposite|behind|beside|next to|adjacent|b\/h)\s+/i.test(trimmed)) return true;
+  // Slash plot numbers like "9/378" or "10/1021-A"
+  if (/^\d+\s*[/\-]\s*\d+[a-z0-9\-]*$/i.test(trimmed)) return true;
   return false;
 }
 
@@ -408,6 +418,67 @@ function buildGranularityCandidates(
   return results;
 }
 
+export async function findNearestPoi(
+  lat: number,
+  lng: number,
+  maxRadiusMeters = 90
+): Promise<LocationSelection | null> {
+  const r = Math.max(25, Math.min(180, Math.round(maxRadiusMeters)));
+  const query = `[out:json][timeout:4];(nwr(around:${r},${lat},${lng})["name"]["amenity"];nwr(around:${r},${lat},${lng})["name"]["tourism"];nwr(around:${r},${lat},${lng})["name"]["shop"];nwr(around:${r},${lat},${lng})["name"]["healthcare"];nwr(around:${r},${lat},${lng})["amenity"="fuel"];);out center 10;`;
+  let data: any = null;
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    const url = `${endpoint}?data=${encodeURIComponent(query)}`;
+    data = await fetchJsonWithTimeout(url, 3500, { 'User-Agent': LOCATION_USER_AGENT });
+    if (data && Array.isArray(data.elements)) break;
+  }
+  if (!data || !Array.isArray(data.elements)) return null;
+
+  let best: LocationSelection | null = null;
+  let bestDist = Infinity;
+
+  for (const el of data.elements) {
+    const tags = el?.tags || {};
+    const name =
+      (typeof tags.name === 'string' && tags.name.trim()) ||
+      (typeof tags['name:en'] === 'string' && tags['name:en'].trim()) ||
+      (typeof tags.brand === 'string' && tags.brand.trim()) ||
+      '';
+    if (!name || isGenericAddressTitle(name)) continue;
+
+    const elLat = Number(el.lat ?? el.center?.lat);
+    const elLng = Number(el.lon ?? el.center?.lon);
+    if (!Number.isFinite(elLat) || !Number.isFinite(elLng)) continue;
+
+    const dist = computeDistanceMeters(lat, lng, elLat, elLng);
+    if (dist > maxRadiusMeters || dist >= bestDist) continue;
+    bestDist = dist;
+
+    const placeType = tags.amenity || tags.tourism || tags.healthcare || tags.shop || 'place';
+    const areaParts = cleanLocationParts([
+      tags['addr:street'],
+      tags['addr:suburb'] || tags['addr:neighbourhood'],
+      tags['addr:city'],
+    ]).filter(p => p.toLowerCase() !== name.toLowerCase());
+
+    const subtitle = areaParts.slice(0, 2).join(', ') || getPlaceCategoryLabel(placeType);
+    const label = cleanLocationParts([name, areaParts[0], areaParts[1]]).join(', ') || name;
+
+    best = {
+      label,
+      title: name,
+      subtitle,
+      latitude: elLat,
+      longitude: elLng,
+      city: tags['addr:city'] || null,
+      placeType,
+      distanceMeters: dist,
+      source: 'nearby',
+    };
+  }
+
+  return best;
+}
+
 export async function reverseGeocodeBest(
   lat: number,
   lng: number
@@ -423,27 +494,50 @@ export async function reverseGeocodeBest(
     candidates.push(sel);
   };
 
-  // 1. Native Expo reverse geocode (fast on iOS/Android when Play Services present)
-  if (Platform.OS !== 'web') {
-    try {
-      const nativeRes = await withTimeout(
-        Location.reverseGeocodeAsync({ latitude: lat, longitude: lng }),
-        3500
-      );
-      if (Array.isArray(nativeRes)) {
-        for (const item of nativeRes.slice(0, 3)) {
-          pushCandidate(formatExpoAddress(item, lat, lng));
-        }
-      }
-    } catch {
-      // Fallback gracefully to OSM / Photon below
+  // Run native geocode and exact nearby POI check in parallel so tapping a
+  // hospital, cafe, petrol pump, or hotel auto-selects the real venue name
+  // instead of a generic "Near ..." or plot number address.
+  const nativePromise =
+    Platform.OS !== 'web'
+      ? withTimeout(Location.reverseGeocodeAsync({ latitude: lat, longitude: lng }), 3500).catch(
+          () => null
+        )
+      : Promise.resolve(null);
+
+  const nearestPoiPromise = findNearestPoi(lat, lng, 90).catch(() => null);
+
+  const [nativeRes, nearestPoi] = await Promise.all([nativePromise, nearestPoiPromise]);
+
+  const formattedNative: LocationSelection[] = Array.isArray(nativeRes)
+    ? nativeRes.slice(0, 3).map(item => formatExpoAddress(item, lat, lng))
+    : [];
+
+  if (nearestPoi) {
+    const areaSource = formattedNative.find(f => f.city || f.region || f.subtitle);
+    if (!nearestPoi.city && areaSource) {
+      nearestPoi.city = areaSource.city;
+      nearestPoi.region = areaSource.region;
+      nearestPoi.country = areaSource.country;
+      nearestPoi.subtitle =
+        cleanLocationParts([areaSource.city, areaSource.region])
+          .filter(p => p.toLowerCase() !== nearestPoi.title.toLowerCase())
+          .join(', ') || nearestPoi.subtitle;
+      nearestPoi.label =
+        cleanLocationParts([nearestPoi.title, areaSource.city]).join(', ') || nearestPoi.title;
     }
+    pushCandidate(nearestPoi);
+  }
+
+  for (const formatted of formattedNative) {
+    // Drop bare generic "Near ..." / plot-number titles if we have a real POI
+    if (nearestPoi && isGenericAddressTitle(formatted.title)) continue;
+    pushCandidate(formatted);
   }
 
   // 2. Query OSM Nominatim reverse & Photon reverse in parallel if native failed or was generic
   const needsRichLookup =
     candidates.length === 0 ||
-    isPlusCodeOrNoise(candidates[0]?.title) ||
+    isGenericAddressTitle(candidates[0]?.title) ||
     candidates[0]?.title === candidates[0]?.city;
 
   if (needsRichLookup || candidates.length < 2) {
@@ -478,8 +572,9 @@ export async function reverseGeocodeBest(
     }
   }
 
-  // Prefer the richest non-coordinate candidate
+  // Prefer the snapped exact POI or first non-generic candidate
   const primary =
+    candidates.find(c => !isGenericAddressTitle(c.title)) ||
     candidates[0] || {
       label: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
       title: 'Current GPS Location',

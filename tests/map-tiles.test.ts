@@ -3,7 +3,9 @@ import {
   clampZoom,
   coordsEqualApprox,
   DEFAULT_MAP_ZOOM,
+  ESRI_DARK_MAX_ZOOM,
   getOsmFallbackTileUrl,
+  getTileSourceSpec,
   getTileUrl,
   getVisibleTiles,
   latLngToWorldPixel,
@@ -91,17 +93,30 @@ describe('mapTiles Web Mercator helpers', () => {
     expect(xs).toContain(0);
   });
 
-  test('returns no-key OSM URLs by default and keyed CartoDB URLs when API key is provided', () => {
+  test('returns Esri Dark / OSM Light URLs by default, overzooms Esri Dark above z16, and supports Carto key', () => {
+    // Default dark mode (no API key): Esri Dark Gray Base
     expect(getTileUrl(15, 23012, 14394, true, true, '')).toBe(
-      'https://tile.openstreetmap.org/15/23012/14394.png'
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/15/14394/23012'
     );
-    expect(getTileUrl(15, 23012, 14394, false, true, '')).toBe(
-      'https://tile.openstreetmap.org/15/23012/14394.png'
-    );
+    // Overzooming Esri Dark at z=17 uses z=16 parent tile scaled 2x
+    const overzoom17 = getTileSourceSpec(17, 46025, 28789, true, true, '');
+    expect(overzoom17.uri).toContain(`/tile/${ESRI_DARK_MAX_ZOOM}/14394/23012`);
+    expect(overzoom17.scale).toBe(2);
+    expect(overzoom17.offsetX).toBe(1);
+    expect(overzoom17.offsetY).toBe(1);
+    expect(overzoom17.needsUserAgent).toBe(false);
+
+    // Default light mode (no API key): OSM standard with User-Agent flag
+    const lightSpec = getTileSourceSpec(15, 23012, 14394, false, true, '');
+    expect(lightSpec.uri).toBe('https://tile.openstreetmap.org/15/23012/14394.png');
+    expect(lightSpec.needsUserAgent).toBe(true);
+    expect(lightSpec.scale).toBe(1);
+
     expect(getOsmFallbackTileUrl(15, 23012, 14394, '')).toBe(
       'https://tile.openstreetmap.de/15/23012/14394.png'
     );
 
+    // Keyed CARTO mode (when EXPO_PUBLIC_CARTO_API_KEY is configured)
     expect(getTileUrl(15, 23012, 14394, true, true, 'test-key')).toBe(
       'https://basemaps.cartocdn.com/dark_all/15/23012/14394@2x.png?key=test-key'
     );

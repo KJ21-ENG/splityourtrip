@@ -38,6 +38,7 @@ import {
   fetchNearbyPlaces,
   formatDistanceMeters,
   formatExpoAddress,
+  isGenericAddressTitle,
   getPlaceCategory,
   getPlaceCategoryColor,
   getPlaceCategoryLabel,
@@ -339,6 +340,44 @@ describe('locationService geocoding, search, and offline persistence', () => {
     expect(fuel[0].title).toBe('Indian Oil');
     expect(fuel[0].subtitle).toBe('Petrol / Fuel');
     expect(fuel[0].placeType).toBe('fuel');
+  });
+
+  test('filters bare "Near" noise and snaps reverse geocode to nearby hospital POI', async () => {
+    expect(isPlusCodeOrNoise('Near')).toBe(true);
+    expect(isGenericAddressTitle('Near Big Bazaar Lane')).toBe(true);
+    expect(isGenericAddressTitle('9/378')).toBe(true);
+    expect(isGenericAddressTitle('Sunshine Global Hospital')).toBe(false);
+
+    mockReverseGeocodeAsync.mockResolvedValueOnce([
+      {
+        name: 'Near',
+        street: 'Big Bazaar Lane',
+        city: 'Surat',
+        region: 'Gujarat',
+        country: 'India',
+      },
+    ]);
+    global.fetch = jest.fn(async (url: any) => {
+      if (String(url).includes('overpass-api.de')) {
+        return {
+          ok: true,
+          json: async () => ({
+            elements: [
+              {
+                lat: 21.15807,
+                lon: 72.77026,
+                tags: { name: 'Sunshine Global Hospital', amenity: 'hospital' },
+              },
+            ],
+          }),
+        } as any;
+      }
+      return { ok: true, json: async () => [] } as any;
+    }) as any;
+
+    const result = await reverseGeocodeBest(21.158, 72.7705);
+    expect(result.primary.title).toBe('Sunshine Global Hospital');
+    expect(result.primary.placeType).toBe('hospital');
   });
 
   test('persists deduplicated recent locations and builds trip-used locations', async () => {

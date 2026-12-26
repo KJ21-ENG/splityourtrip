@@ -137,6 +137,8 @@ export function getVisibleTiles(
   return tiles;
 }
 
+export const ESRI_DARK_MAX_ZOOM = 16;
+
 export function getCartoApiKey(): string {
   const key = process.env.EXPO_PUBLIC_CARTO_API_KEY;
   return typeof key === 'string' ? key.trim() : '';
@@ -147,6 +149,66 @@ export function hasCartoApiKey(cartoApiKey?: string): boolean {
   return key.length > 0;
 }
 
+export function isUsingEsriDarkTiles(isDark: boolean, cartoApiKey?: string): boolean {
+  return isDark && !hasCartoApiKey(cartoApiKey);
+}
+
+export interface TileSourceSpec {
+  uri: string;
+  /** Greater than 1 when overzooming a lower-zoom tile (e.g. Esri dark at z=17..18). */
+  scale: number;
+  /** Normalized offset inside the scaled parent tile [0..scale-1]. */
+  offsetX: number;
+  offsetY: number;
+  /** True when the tile URL requires our custom User-Agent header on native. */
+  needsUserAgent: boolean;
+}
+
+export function getTileSourceSpec(
+  z: number,
+  x: number,
+  y: number,
+  isDark: boolean,
+  retina = true,
+  cartoApiKey?: string
+): TileSourceSpec {
+  const key = (cartoApiKey !== undefined ? cartoApiKey : getCartoApiKey()).trim();
+  if (key) {
+    const style = isDark ? 'dark_all' : 'rastertiles/voyager';
+    const suffix = retina ? '@2x' : '';
+    return {
+      uri: `https://basemaps.cartocdn.com/${style}/${z}/${x}/${y}${suffix}.png?key=${encodeURIComponent(key)}`,
+      scale: 1,
+      offsetX: 0,
+      offsetY: 0,
+      needsUserAgent: false,
+    };
+  }
+
+  if (isDark) {
+    const clampedZ = Math.min(z, ESRI_DARK_MAX_ZOOM);
+    const diff = Math.max(0, z - clampedZ);
+    const scale = Math.pow(2, diff);
+    const srcX = Math.floor(x / scale);
+    const srcY = Math.floor(y / scale);
+    return {
+      uri: `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${clampedZ}/${srcY}/${srcX}`,
+      scale,
+      offsetX: x - srcX * scale,
+      offsetY: y - srcY * scale,
+      needsUserAgent: false,
+    };
+  }
+
+  return {
+    uri: `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
+    scale: 1,
+    offsetX: 0,
+    offsetY: 0,
+    needsUserAgent: true,
+  };
+}
+
 export function getTileUrl(
   z: number,
   x: number,
@@ -155,13 +217,7 @@ export function getTileUrl(
   retina = true,
   cartoApiKey?: string
 ): string {
-  const key = (cartoApiKey !== undefined ? cartoApiKey : getCartoApiKey()).trim();
-  if (key) {
-    const style = isDark ? 'dark_all' : 'rastertiles/voyager';
-    const suffix = retina ? '@2x' : '';
-    return `https://basemaps.cartocdn.com/${style}/${z}/${x}/${y}${suffix}.png?key=${encodeURIComponent(key)}`;
-  }
-  return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+  return getTileSourceSpec(z, x, y, isDark, retina, cartoApiKey).uri;
 }
 
 export function getOsmFallbackTileUrl(

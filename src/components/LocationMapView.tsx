@@ -20,9 +20,9 @@ import {
   clampZoom,
   DEFAULT_MAP_ZOOM,
   getOsmFallbackTileUrl,
-  getTileUrl,
+  getTileSourceSpec,
   getVisibleTiles,
-  hasCartoApiKey,
+  isUsingEsriDarkTiles,
   latLngToWorldPixel,
   MapCoords,
   MAX_MAP_ZOOM,
@@ -304,8 +304,7 @@ export default function LocationMapView({
     return pt ? { left: pt.x, top: pt.y } : null;
   }, [markerCoords, project]);
 
-  const usingCarto = hasCartoApiKey();
-  const applyDarkOsmFilter = isDark && !usingCarto;
+  const usingEsriDark = isUsingEsriDarkTiles(isDark);
   const tileSourceHeaders = Platform.OS === 'web' ? undefined : TILE_REQUEST_HEADERS;
 
   const mapBg = isDark ? '#1B222C' : '#E8EDF2';
@@ -334,21 +333,58 @@ export default function LocationMapView({
           {
             transform: [{ translateX: panDelta.dx }, { translateY: panDelta.dy }],
           },
-          applyDarkOsmFilter && Platform.OS === 'web'
-            ? ({ filter: 'invert(0.92) hue-rotate(180deg) brightness(0.92) contrast(0.92)' } as any)
-            : null,
         ]}
         pointerEvents="none"
       >
         {visibleTiles.map(tile => {
           const useFallback = Boolean(fallbackTiles[tile.key]);
-          const uri = useFallback
-            ? getOsmFallbackTileUrl(tile.z, tile.x, tile.y)
-            : getTileUrl(tile.z, tile.x, tile.y, isDark, true);
+          const spec = useFallback
+            ? {
+                uri: getOsmFallbackTileUrl(tile.z, tile.x, tile.y),
+                scale: 1,
+                offsetX: 0,
+                offsetY: 0,
+                needsUserAgent: true,
+              }
+            : getTileSourceSpec(tile.z, tile.x, tile.y, isDark, true);
           const source =
-            tileSourceHeaders && !(usingCarto && !useFallback)
-              ? { uri, headers: tileSourceHeaders }
-              : { uri };
+            tileSourceHeaders && spec.needsUserAgent
+              ? { uri: spec.uri, headers: tileSourceHeaders }
+              : { uri: spec.uri };
+          const tileLeft = Math.floor(tile.left);
+          const tileTop = Math.floor(tile.top);
+
+          if (spec.scale > 1) {
+            return (
+              <View
+                key={tile.key}
+                style={[
+                  styles.tile,
+                  styles.overzoomClip,
+                  { left: tileLeft, top: tileTop },
+                ]}
+              >
+                <Image
+                  source={source}
+                  style={{
+                    position: 'absolute',
+                    width: TILE_SIZE * spec.scale + 1,
+                    height: TILE_SIZE * spec.scale + 1,
+                    left: -spec.offsetX * TILE_SIZE,
+                    top: -spec.offsetY * TILE_SIZE,
+                  }}
+                  resizeMode="cover"
+                  fadeDuration={0}
+                  onError={() => {
+                    if (!useFallback) {
+                      setFallbackTiles(prev => (prev[tile.key] ? prev : { ...prev, [tile.key]: true }));
+                    }
+                  }}
+                />
+              </View>
+            );
+          }
+
           return (
             <Image
               key={tile.key}
@@ -356,8 +392,8 @@ export default function LocationMapView({
               style={[
                 styles.tile,
                 {
-                  left: Math.floor(tile.left),
-                  top: Math.floor(tile.top),
+                  left: tileLeft,
+                  top: tileTop,
                 },
               ]}
               resizeMode="cover"
@@ -372,9 +408,9 @@ export default function LocationMapView({
         })}
       </View>
 
-      {/* Subtle dark-mode dim scrim when rendering light OSM tiles on native */}
-      {applyDarkOsmFilter && Platform.OS !== 'web' && (
-        <View style={[StyleSheet.absoluteFill, styles.darkOsmScrim]} pointerEvents="none" />
+      {/* Subtle dark contrast polish on Esri Dark Gray Base */}
+      {usingEsriDark && (
+        <View style={[StyleSheet.absoluteFill, styles.darkMapPolish]} pointerEvents="none" />
       )}
 
       {/* SVG Polylines Layer (renders routes in geographic lockstep) */}
@@ -602,8 +638,11 @@ const styles = StyleSheet.create({
     width: TILE_SIZE + 0.5,
     height: TILE_SIZE + 0.5,
   },
-  darkOsmScrim: {
-    backgroundColor: 'rgba(15, 23, 42, 0.24)',
+  overzoomClip: {
+    overflow: 'hidden',
+  },
+  darkMapPolish: {
+    backgroundColor: 'rgba(15, 23, 42, 0.14)',
   },
   pinOverlay: {
     ...StyleSheet.absoluteFillObject,
