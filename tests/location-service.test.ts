@@ -30,6 +30,7 @@ jest.mock('expo-location', () => ({
 }));
 
 import {
+  buildOverpassNearbyQuery,
   buildTripUsedLocations,
   cleanLocationParts,
   computeDistanceMeters,
@@ -37,6 +38,9 @@ import {
   fetchNearbyPlaces,
   formatDistanceMeters,
   formatExpoAddress,
+  getPlaceCategory,
+  getPlaceCategoryColor,
+  getPlaceCategoryLabel,
   getPlaceIconName,
   getRecentLocations,
   isPlusCodeOrNoise,
@@ -281,6 +285,60 @@ describe('locationService geocoding, search, and offline persistence', () => {
     }) as any;
     expect(await fetchNearbyPlaces(19.06, 72.83)).toEqual([]);
     expect(await searchPlaces('Taj')).toEqual([]);
+  });
+
+  test('categorizes cafes, petrol pumps, hotels, food, banks, and medical POIs', () => {
+    expect(getPlaceCategory('cafe')).toBe('cafe');
+    expect(getPlaceCategory('catering.cafe.coffee_shop')).toBe('cafe');
+    expect(getPlaceCategory('fuel')).toBe('fuel');
+    expect(getPlaceCategory('service.vehicle.fuel')).toBe('fuel');
+    expect(getPlaceCategory('hotel')).toBe('hotel');
+    expect(getPlaceCategory('restaurant')).toBe('food');
+    expect(getPlaceCategory('atm')).toBe('bank');
+    expect(getPlaceCategory('pharmacy')).toBe('medical');
+    expect(getPlaceCategory('supermarket')).toBe('shop');
+
+    expect(getPlaceCategoryLabel('fuel')).toBe('Petrol / Fuel');
+    expect(getPlaceCategoryLabel('cafe')).toBe('Cafe');
+    expect(getPlaceCategoryLabel('hotel')).toBe('Hotel / Stay');
+    expect(getPlaceCategoryColor('fuel')).toBe('#EF4444');
+    expect(getPlaceCategoryColor('cafe')).toBe('#D97706');
+    expect(getPlaceIconName('atm')).toBe('card');
+    expect(getPlaceIconName('pharmacy')).toBe('medkit');
+
+    const fuelQuery = buildOverpassNearbyQuery(21.1959, 72.8302, 'fuel', 3000, 15);
+    expect(fuelQuery).toContain('"amenity"="fuel"');
+    expect(fuelQuery).toContain('around:3000,21.1959,72.8302');
+
+    const cafeQuery = buildOverpassNearbyQuery(21.1959, 72.8302, 'cafe', 2500, 15);
+    expect(cafeQuery).toContain('"amenity"="cafe"');
+    expect(cafeQuery).toContain('coffee|tea|bakery');
+  });
+
+  test('fetchNearbyPlaces falls back to brand name for unnamed petrol pumps', async () => {
+    global.fetch = jest.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes('overpass-api.de')) {
+        return {
+          ok: true,
+          json: async () => ({
+            elements: [
+              {
+                lat: 21.1965,
+                lon: 72.831,
+                tags: { amenity: 'fuel', brand: 'Indian Oil' },
+              },
+            ],
+          }),
+        } as any;
+      }
+      return { ok: true, json: async () => [] } as any;
+    }) as any;
+
+    const fuel = await fetchNearbyPlaces(21.1959, 72.8302, 10, { category: 'fuel' });
+    expect(fuel[0].title).toBe('Indian Oil');
+    expect(fuel[0].subtitle).toBe('Petrol / Fuel');
+    expect(fuel[0].placeType).toBe('fuel');
   });
 
   test('persists deduplicated recent locations and builds trip-used locations', async () => {

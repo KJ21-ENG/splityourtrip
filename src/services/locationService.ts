@@ -5,6 +5,41 @@ import type { Expense } from '../types/database';
 
 export type LocationSource = 'gps' | 'nearby' | 'search' | 'recent' | 'manual' | 'map';
 
+export type PlaceCategory = 'all' | 'cafe' | 'food' | 'fuel' | 'hotel' | 'shop' | 'bank' | 'medical';
+
+export interface PlaceCategoryOption {
+  id: PlaceCategory;
+  label: string;
+  icon: string;
+  color: string;
+}
+
+export const PLACE_CATEGORIES: PlaceCategoryOption[] = [
+  { id: 'all', label: 'All', icon: 'sparkles', color: '#4A90E2' },
+  { id: 'cafe', label: 'Cafes', icon: 'cafe', color: '#D97706' },
+  { id: 'food', label: 'Food', icon: 'restaurant', color: '#EA580C' },
+  { id: 'fuel', label: 'Petrol', icon: 'car', color: '#EF4444' },
+  { id: 'hotel', label: 'Hotels', icon: 'bed', color: '#8B5CF6' },
+  { id: 'shop', label: 'Shops', icon: 'bag-handle', color: '#10B981' },
+  { id: 'bank', label: 'ATM/Bank', icon: 'card', color: '#0284C7' },
+  { id: 'medical', label: 'Medical', icon: 'medkit', color: '#EC4899' },
+];
+
+export interface FetchNearbyOptions {
+  category?: PlaceCategory;
+  radiusMeters?: number;
+}
+
+const NEARBY_CACHE_TTL_MS = 120_000;
+const nearbyCache = new Map<string, { ts: number; data: LocationSelection[] }>();
+
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter',
+];
+
+const LOCATION_USER_AGENT = 'SplitYourTrip/1.0 (expense-location-picker)';
+
 export interface LocationSelection {
   /** Clean concise display label persisted to expense.location */
   label: string;
@@ -465,56 +500,370 @@ export async function reverseGeocodeBest(
   return { primary, candidates };
 }
 
-export async function fetchNearbyPlaces(
+export function getGeoapifyApiKey(): string {
+  const key = process.env.EXPO_PUBLIC_GEOAPIFY_API_KEY;
+  return typeof key === 'string' ? key.trim() : '';
+}
+
+function getDefaultRadiusForCategory(category: PlaceCategory): number {
+  switch (category) {
+    case 'fuel':
+      return 3000;
+    case 'cafe':
+    case 'hotel':
+      return 2500;
+    case 'food':
+      return 1800;
+    case 'shop':
+    case 'bank':
+    case 'medical':
+      return 1800;
+    default:
+      return 1500;
+  }
+}
+
+export function buildOverpassNearbyQuery(
   latitude: number,
   longitude: number,
-  limit = 10
-): Promise<LocationSelection[]> {
-  const query = `[out:json][timeout:4];(node(around:400,${latitude},${longitude})["name"]["amenity"];node(around:400,${latitude},${longitude})["name"]["shop"];node(around:400,${latitude},${longitude})["name"]["tourism"];way(around:400,${latitude},${longitude})["name"]["amenity"];way(around:400,${latitude},${longitude})["name"]["tourism"];);out center ${limit};`;
-  const url = `https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`;
+  category: PlaceCategory,
+  radiusMeters: number,
+  limit: number
+): string {
+  const r = Math.max(300, Math.min(8000, Math.round(radiusMeters)));
+  const lim = Math.max(5, Math.min(40, Math.round(limit)));
 
-  const data = await fetchJsonWithTimeout(url, 4200);
+  switch (category) {
+    case 'cafe':
+      return `[out:json][timeout:6];(nwr(around:${r},${latitude},${longitude})["name"]["amenity"="cafe"];nwr(around:${r},${latitude},${longitude})["name"]["shop"~"coffee|tea|bakery|pastry"];nwr(around:${r},${latitude},${longitude})["brand"]["amenity"="cafe"];);out center ${lim};`;
+    case 'food':
+      return `[out:json][timeout:6];(nwr(around:${r},${latitude},${longitude})["name"]["amenity"~"restaurant|fast_food|food_court|ice_cream|bar|pub"];nwr(around:${r},${latitude},${longitude})["brand"]["amenity"~"restaurant|fast_food"];);out center ${lim};`;
+    case 'fuel':
+      return `[out:json][timeout:6];(nwr(around:${r},${latitude},${longitude})["amenity"="fuel"];nwr(around:${r},${latitude},${longitude})["amenity"="charging_station"];);out center ${lim};`;
+    case 'hotel':
+      return `[out:json][timeout:6];(nwr(around:${r},${latitude},${longitude})["name"]["tourism"~"hotel|guest_house|hostel|motel|resort|apartment"];nwr(around:${r},${latitude},${longitude})["brand"]["tourism"~"hotel|motel|resort"];);out center ${lim};`;
+    case 'shop':
+      return `[out:json][timeout:6];(nwr(around:${r},${latitude},${longitude})["name"]["shop"~"supermarket|convenience|mall|department_store|clothes|electronics|chemist|bakery|general"];);out center ${lim};`;
+    case 'bank':
+      return `[out:json][timeout:6];(nwr(around:${r},${latitude},${longitude})["amenity"~"bank|atm"];);out center ${lim};`;
+    case 'medical':
+      return `[out:json][timeout:6];(nwr(around:${r},${latitude},${longitude})["name"]["amenity"~"hospital|clinic|pharmacy|doctors|dentist"];);out center ${lim};`;
+    default:
+      return `[out:json][timeout:6];(nwr(around:${r},${latitude},${longitude})["name"]["amenity"~"cafe|restaurant|fast_food|fuel|bank|atm|pharmacy|hospital|food_court|ice_cream|bar|pub"];nwr(around:${r},${latitude},${longitude})["amenity"="fuel"];nwr(around:${r},${latitude},${longitude})["name"]["tourism"~"hotel|guest_house|hostel|motel|resort|attraction"];nwr(around:${Math.min(r, 1200)},${latitude},${longitude})["name"]["shop"~"supermarket|mall|bakery|coffee|convenience"];);out center ${lim};`;
+  }
+}
+
+function getGeoapifyCategoriesParam(category: PlaceCategory): string {
+  switch (category) {
+    case 'cafe':
+      return 'catering.cafe,catering.cafe.coffee_shop,catering.cafe.tea,commercial.food_and_drink.bakery';
+    case 'food':
+      return 'catering.restaurant,catering.fast_food,catering.food_court,catering.ice_cream,catering.bar,catering.pub';
+    case 'fuel':
+      return 'service.vehicle.fuel,service.vehicle.charging_station';
+    case 'hotel':
+      return 'accommodation.hotel,accommodation.hostel,accommodation.motel,accommodation.guest_house';
+    case 'shop':
+      return 'commercial.supermarket,commercial.shopping_mall,commercial.convenience,commercial.department_store,commercial.clothing';
+    case 'bank':
+      return 'service.financial.bank,service.financial.atm';
+    case 'medical':
+      return 'healthcare.hospital,healthcare.clinic_or_praxis,healthcare.pharmacy';
+    default:
+      return 'catering.cafe,catering.restaurant,catering.fast_food,service.vehicle.fuel,accommodation.hotel,commercial.supermarket,commercial.shopping_mall,service.financial.atm,healthcare.pharmacy,tourism.attraction';
+  }
+}
+
+function getNominatimTermsForCategory(category: PlaceCategory): string[] {
+  switch (category) {
+    case 'cafe':
+      return ['cafe', 'coffee'];
+    case 'food':
+      return ['restaurant'];
+    case 'fuel':
+      return ['fuel', 'petrol pump'];
+    case 'hotel':
+      return ['hotel'];
+    case 'shop':
+      return ['supermarket', 'mall'];
+    case 'bank':
+      return ['bank', 'atm'];
+    case 'medical':
+      return ['pharmacy', 'hospital'];
+    default:
+      return ['cafe', 'restaurant', 'fuel', 'hotel'];
+  }
+}
+
+function mergeDedupedPlaces(
+  target: LocationSelection[],
+  incoming: LocationSelection[],
+  refLat: number,
+  refLng: number
+): void {
+  for (const item of incoming) {
+    if (!item || !item.title || isPlusCodeOrNoise(item.title)) continue;
+    const normTitle = item.title.trim().toLowerCase();
+    const isDuplicate = target.some(existing => {
+      if (existing.title.trim().toLowerCase() !== normTitle) return false;
+      if (
+        existing.latitude !== null &&
+        existing.longitude !== null &&
+        item.latitude !== null &&
+        item.longitude !== null
+      ) {
+        return (
+          computeDistanceMeters(
+            existing.latitude,
+            existing.longitude,
+            item.latitude,
+            item.longitude
+          ) < 60
+        );
+      }
+      return existing.label.toLowerCase() === item.label.toLowerCase();
+    });
+    if (isDuplicate) continue;
+
+    const distanceMeters =
+      item.latitude !== null && item.longitude !== null
+        ? computeDistanceMeters(refLat, refLng, item.latitude, item.longitude)
+        : item.distanceMeters ?? null;
+
+    target.push({
+      ...item,
+      distanceMeters,
+    });
+  }
+}
+
+async function fetchNearbyViaGeoapify(
+  latitude: number,
+  longitude: number,
+  category: PlaceCategory,
+  radiusMeters: number,
+  limit: number,
+  apiKey: string
+): Promise<LocationSelection[]> {
+  const categories = getGeoapifyCategoriesParam(category);
+  const url =
+    `https://api.geoapify.com/v2/places?categories=${encodeURIComponent(categories)}` +
+    `&filter=circle:${longitude},${latitude},${Math.round(radiusMeters)}` +
+    `&bias=proximity:${longitude},${latitude}&limit=${limit}&apiKey=${encodeURIComponent(apiKey)}`;
+
+  const data = await fetchJsonWithTimeout(url, 6000);
+  if (!data || !Array.isArray(data.features)) return [];
+
+  const out: LocationSelection[] = [];
+  for (const feat of data.features) {
+    const props = feat?.properties;
+    const coords = feat?.geometry?.coordinates;
+    if (!props) continue;
+
+    const lng = Array.isArray(coords) ? Number(coords[0]) : Number(props.lon);
+    const lat = Array.isArray(coords) ? Number(coords[1]) : Number(props.lat);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+    const name =
+      (typeof props.name === 'string' && props.name.trim()) ||
+      (typeof props.brand === 'string' && props.brand.trim()) ||
+      '';
+    if (!name || isPlusCodeOrNoise(name)) continue;
+
+    const rawCats: string[] = Array.isArray(props.categories) ? props.categories : [];
+    const primaryCat =
+      rawCats.find(c => /(cafe|coffee|bakery|restaurant|fast_food|fuel|hotel|hostel|motel|guest_house|atm|bank|pharmacy|hospital|supermarket|mall)/.test(c)) ||
+      rawCats[0] ||
+      category;
+
+    const areaParts = cleanLocationParts([
+      props.street,
+      props.suburb || props.district,
+      props.city,
+    ]).filter(p => p.toLowerCase() !== name.toLowerCase());
+
+    const subtitle = areaParts.slice(0, 2).join(', ');
+    const label = cleanLocationParts([name, areaParts[0], areaParts[1]]).join(', ') || name;
+
+    out.push({
+      label,
+      title: name,
+      subtitle,
+      latitude: lat,
+      longitude: lng,
+      city: props.city || null,
+      region: props.state || null,
+      country: props.country || null,
+      postalCode: props.postcode || null,
+      placeType: primaryCat,
+      distanceMeters: computeDistanceMeters(latitude, longitude, lat, lng),
+      source: 'nearby',
+    });
+  }
+
+  return out;
+}
+
+async function fetchNearbyViaOverpass(
+  latitude: number,
+  longitude: number,
+  category: PlaceCategory,
+  radiusMeters: number,
+  limit: number
+): Promise<LocationSelection[]> {
+  const query = buildOverpassNearbyQuery(latitude, longitude, category, radiusMeters, Math.max(limit * 2, 24));
+  let data: any = null;
+
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    const url = `${endpoint}?data=${encodeURIComponent(query)}`;
+    data = await fetchJsonWithTimeout(url, 6500, { 'User-Agent': LOCATION_USER_AGENT });
+    if (data && Array.isArray(data.elements)) break;
+  }
+
   if (!data || !Array.isArray(data.elements)) return [];
 
   const results: LocationSelection[] = [];
-  const seen = new Set<string>();
-
   for (const el of data.elements) {
     const tags = el?.tags || {};
-    const name = typeof tags.name === 'string' ? tags.name.trim() : '';
-    if (!name || isPlusCodeOrNoise(name)) continue;
+    const rawName =
+      (typeof tags.name === 'string' && tags.name.trim()) ||
+      (typeof tags['name:en'] === 'string' && tags['name:en'].trim()) ||
+      (typeof tags.brand === 'string' && tags.brand.trim()) ||
+      (typeof tags.operator === 'string' && tags.operator.trim()) ||
+      '';
+    if (!rawName || isPlusCodeOrNoise(rawName)) continue;
 
     const elLat = Number(el.lat ?? el.center?.lat);
     const elLng = Number(el.lon ?? el.center?.lon);
     if (!Number.isFinite(elLat) || !Number.isFinite(elLng)) continue;
 
+    const placeType = tags.amenity || tags.tourism || tags.shop || tags.leisure || category;
     const areaParts = cleanLocationParts([
       tags['addr:street'],
       tags['addr:suburb'] || tags['addr:neighbourhood'],
       tags['addr:city'],
-    ]).filter(p => p.toLowerCase() !== name.toLowerCase());
+    ]).filter(p => p.toLowerCase() !== rawName.toLowerCase());
 
-    const subtitle = areaParts.slice(0, 2).join(', ');
-    const label = cleanLocationParts([name, areaParts[0], areaParts[1]]).join(', ') || name;
-    const key = label.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const subtitle = areaParts.slice(0, 2).join(', ') || getPlaceCategoryLabel(placeType);
+    const label = cleanLocationParts([rawName, areaParts[0], areaParts[1]]).join(', ') || rawName;
 
     results.push({
       label,
-      title: name,
+      title: rawName,
       subtitle,
       latitude: elLat,
       longitude: elLng,
       city: tags['addr:city'] || null,
-      placeType: tags.amenity || tags.shop || tags.tourism || 'place',
+      placeType,
       distanceMeters: computeDistanceMeters(latitude, longitude, elLat, elLng),
       source: 'nearby',
     });
   }
 
+  return results;
+}
+
+async function fetchNearbyViaNominatim(
+  latitude: number,
+  longitude: number,
+  category: PlaceCategory,
+  radiusMeters: number,
+  limit: number
+): Promise<LocationSelection[]> {
+  const deltaLat = Math.max(0.012, radiusMeters / 111_000);
+  const cosLat = Math.max(0.2, Math.cos((latitude * Math.PI) / 180));
+  const deltaLng = deltaLat / cosLat;
+  const viewbox = `${(longitude - deltaLng).toFixed(5)},${(latitude + deltaLat).toFixed(5)},${(longitude + deltaLng).toFixed(5)},${(latitude - deltaLat).toFixed(5)}`;
+
+  const terms = getNominatimTermsForCategory(category);
+  const perTermLimit = Math.max(4, Math.ceil(limit / terms.length));
+
+  const responses = await Promise.all(
+    terms.slice(0, 2).map(term => {
+      const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(term)}&format=jsonv2&viewbox=${viewbox}&bounded=1&addressdetails=1&limit=${perTermLimit}`;
+      return fetchJsonWithTimeout(url, 5500, { 'User-Agent': LOCATION_USER_AGENT });
+    })
+  );
+
+  const out: LocationSelection[] = [];
+  for (const data of responses) {
+    if (!Array.isArray(data)) continue;
+    for (const item of data) {
+      const parsed = parseNominatimItem(item, { latitude, longitude }, 'nearby');
+      if (parsed && parsed.latitude !== null && parsed.longitude !== null) {
+        out.push(parsed);
+      }
+    }
+  }
+  return out;
+}
+
+export async function fetchNearbyPlaces(
+  latitude: number,
+  longitude: number,
+  limit = 14,
+  options?: FetchNearbyOptions
+): Promise<LocationSelection[]> {
+  const category: PlaceCategory = options?.category ?? 'all';
+  const radiusMeters = options?.radiusMeters ?? getDefaultRadiusForCategory(category);
+  const cacheKey = `${latitude.toFixed(3)}_${longitude.toFixed(3)}_${category}_${radiusMeters}_${limit}`;
+  const cached = nearbyCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < NEARBY_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const results: LocationSelection[] = [];
+  const geoapifyKey = getGeoapifyApiKey();
+
+  // 1. Optional Geoapify Places API (when EXPO_PUBLIC_GEOAPIFY_API_KEY is configured)
+  if (geoapifyKey) {
+    const geoPlaces = await fetchNearbyViaGeoapify(
+      latitude,
+      longitude,
+      category,
+      radiusMeters,
+      limit,
+      geoapifyKey
+    );
+    mergeDedupedPlaces(results, geoPlaces, latitude, longitude);
+  }
+
+  // 2. Default zero-key Overpass API (with mirror fallback + brand/operator names for fuel pumps)
+  if (results.length < 4) {
+    const overpassPlaces = await fetchNearbyViaOverpass(
+      latitude,
+      longitude,
+      category,
+      radiusMeters,
+      limit
+    );
+    mergeDedupedPlaces(results, overpassPlaces, latitude, longitude);
+  }
+
+  // 3. Fallback / supplement via Nominatim bounded viewbox when Overpass is sparse or timed out
+  if (results.length < 4) {
+    const nominatimPlaces = await fetchNearbyViaNominatim(
+      latitude,
+      longitude,
+      category,
+      radiusMeters,
+      limit
+    );
+    mergeDedupedPlaces(results, nominatimPlaces, latitude, longitude);
+  }
+
   results.sort((a, b) => (a.distanceMeters ?? 999999) - (b.distanceMeters ?? 999999));
-  return results.slice(0, limit);
+  const finalResults = results.slice(0, limit);
+
+  if (finalResults.length > 0) {
+    nearbyCache.set(cacheKey, { ts: Date.now(), data: finalResults });
+    if (nearbyCache.size > 40) {
+      const oldestKey = nearbyCache.keys().next().value;
+      if (oldestKey) nearbyCache.delete(oldestKey);
+    }
+  }
+
+  return finalResults;
 }
 
 export async function searchPlaces(
@@ -736,13 +1085,54 @@ export function buildTripUsedLocations(expenses: Array<Pick<Expense, 'location' 
   return results;
 }
 
+export function getPlaceCategory(placeType?: string | null): PlaceCategory {
+  const t = (placeType || '').toLowerCase();
+  if (/(cafe|coffee|bakery|tea|pastry)/.test(t)) return 'cafe';
+  if (/(fuel|gas|petrol|charging)/.test(t)) return 'fuel';
+  if (/(hotel|hostel|motel|guest_house|resort|lodging|stay|accommodation)/.test(t)) return 'hotel';
+  if (/(restaurant|food|fast_food|dining|bistro|eatery|dhaba|ice_cream|bar|pub|catering)/.test(t)) return 'food';
+  if (/(bank|atm|financial)/.test(t)) return 'bank';
+  if (/(hospital|clinic|pharmacy|doctor|dentist|medical|healthcare|chemist)/.test(t)) return 'medical';
+  if (/(supermarket|grocery|mall|shop|market|store|convenience|clothes|electronics|commercial)/.test(t)) return 'shop';
+  return 'all';
+}
+
+export function getPlaceCategoryColor(placeType?: string | null): string {
+  const cat = getPlaceCategory(placeType);
+  return PLACE_CATEGORIES.find(c => c.id === cat)?.color || '#4A90E2';
+}
+
+export function getPlaceCategoryLabel(placeType?: string | null): string {
+  const cat = getPlaceCategory(placeType);
+  switch (cat) {
+    case 'cafe':
+      return 'Cafe';
+    case 'food':
+      return 'Food';
+    case 'fuel':
+      return 'Petrol / Fuel';
+    case 'hotel':
+      return 'Hotel / Stay';
+    case 'shop':
+      return 'Shop';
+    case 'bank':
+      return 'ATM / Bank';
+    case 'medical':
+      return 'Medical';
+    default:
+      return 'Nearby Place';
+  }
+}
+
 export function getPlaceIconName(placeType?: string | null): string {
   const t = (placeType || '').toLowerCase();
-  if (/(restaurant|food|fast_food|dining|bistro|eatery|dhaba)/.test(t)) return 'restaurant';
-  if (/(cafe|coffee|bakery|tea|bar|pub)/.test(t)) return 'cafe';
-  if (/(hotel|hostel|motel|guest_house|resort|lodging|stay)/.test(t)) return 'bed';
+  if (/(cafe|coffee|bakery|tea|pastry)/.test(t)) return 'cafe';
+  if (/(restaurant|food|fast_food|dining|bistro|eatery|dhaba|bar|pub|ice_cream)/.test(t)) return 'restaurant';
+  if (/(hotel|hostel|motel|guest_house|resort|lodging|stay|accommodation)/.test(t)) return 'bed';
   if (/(fuel|gas|petrol|charging)/.test(t)) return 'car';
-  if (/(supermarket|grocery|mall|shop|market|store|convenience)/.test(t)) return 'bag-handle';
+  if (/(bank|atm|financial)/.test(t)) return 'card';
+  if (/(hospital|clinic|pharmacy|doctor|dentist|medical|healthcare|chemist)/.test(t)) return 'medkit';
+  if (/(supermarket|grocery|mall|shop|market|store|convenience|commercial)/.test(t)) return 'bag-handle';
   if (/(station|airport|bus|rail|metro|ferry|transit)/.test(t)) return 'train';
   if (/(beach|park|attraction|museum|viewpoint|temple|tourism)/.test(t)) return 'compass';
   if (/(city|town|village|locality|suburb|district)/.test(t)) return 'business';

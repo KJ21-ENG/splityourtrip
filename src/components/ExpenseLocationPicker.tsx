@@ -21,13 +21,19 @@ import { Expense } from '../types/database';
 import { MapCoords, PICKER_MAP_ZOOM } from '../services/mapTiles';
 import {
   buildTripUsedLocations,
+  computeDistanceMeters,
   detectCurrentLocation,
   fetchNearbyPlaces,
   formatDistanceMeters,
+  getPlaceCategory,
+  getPlaceCategoryColor,
+  getPlaceCategoryLabel,
   getPlaceIconName,
   getRecentLocations,
   LocationPermissionState,
   LocationSelection,
+  PLACE_CATEGORIES,
+  PlaceCategory,
   reverseGeocodeBest,
   searchPlaces,
 } from '../services/locationService';
@@ -64,6 +70,8 @@ export default function ExpenseLocationPicker({
   const [gpsCandidates, setGpsCandidates] = useState<LocationSelection[]>([]);
   const [nearbyPlaces, setNearbyPlaces] = useState<LocationSelection[]>([]);
   const [loadingNearby, setLoadingNearby] = useState(false);
+  const [selectedCategory, setSelectedCategory] = useState<PlaceCategory>('all');
+  const [highlightedPoi, setHighlightedPoi] = useState<LocationSelection | null>(null);
   const [recentLocations, setRecentLocations] = useState<LocationSelection[]>([]);
   const [selectedDetails, setSelectedDetails] = useState<LocationSelection | null>(null);
 
@@ -84,9 +92,11 @@ export default function ExpenseLocationPicker({
   const hasAutoDetectedRef = useRef(false);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pinDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPoiCenterRef = useRef<{ latitude: number; longitude: number; category: PlaceCategory } | null>(null);
   const activeSearchReqRef = useRef(0);
   const activeDetectReqRef = useRef(0);
   const activePinReqRef = useRef(0);
+  const activeNearbyReqRef = useRef(0);
 
   const primaryBtnFg = isDark ? (colors.textOnSilver || '#B5504F') : '#FFFFFF';
 
@@ -107,16 +117,61 @@ export default function ExpenseLocationPicker({
     };
   }, []);
 
-  const loadNearbyForCoords = useCallback(async (lat: number, lng: number) => {
-    setLoadingNearby(true);
-    try {
-      const places = await fetchNearbyPlaces(lat, lng, 10);
-      setNearbyPlaces(places);
-    } catch {
-      // Non-blocking fallback
-    } finally {
-      setLoadingNearby(false);
+  const loadNearbyForCoords = useCallback(
+    async (lat: number, lng: number, category: PlaceCategory = 'all', force = false) => {
+      const prev = lastPoiCenterRef.current;
+      if (
+        !force &&
+        prev &&
+        prev.category === category &&
+        computeDistanceMeters(prev.latitude, prev.longitude, lat, lng) < 180
+      ) {
+        return;
+      }
+      lastPoiCenterRef.current = { latitude: lat, longitude: lng, category };
+      const reqId = ++activeNearbyReqRef.current;
+      setLoadingNearby(true);
+      try {
+        const places = await fetchNearbyPlaces(lat, lng, 16, { category });
+        if (reqId === activeNearbyReqRef.current) {
+          setNearbyPlaces(places);
+        }
+      } catch {
+        // Non-blocking fallback
+      } finally {
+        if (reqId === activeNearbyReqRef.current) {
+          setLoadingNearby(false);
+        }
+      }
+    },
+    []
+  );
+
+  const handleSelectCategory = useCallback(
+    (category: PlaceCategory) => {
+      setSelectedCategory(category);
+      setHighlightedPoi(null);
+      const center =
+        pinCoords ||
+        coords ||
+        (gpsPrimary?.latitude != null && gpsPrimary?.longitude != null
+          ? { latitude: gpsPrimary.latitude, longitude: gpsPrimary.longitude }
+          : null);
+      if (center) {
+        loadNearbyForCoords(center.latitude, center.longitude, category, true);
+      }
+    },
+    [pinCoords, coords, gpsPrimary, loadNearbyForCoords]
+  );
+
+  const handleTapMapPoi = useCallback((poi: LocationSelection) => {
+    setHighlightedPoi(poi);
+    setHasMovedPin(true);
+    if (poi.latitude !== null && poi.longitude !== null) {
+      setPinCoords({ latitude: poi.latitude, longitude: poi.longitude });
     }
+    setPinCandidate({ ...poi, source: 'nearby' });
+    setResolvingPin(false);
   }, []);
 
   const resolvePinAddress = useCallback((nextCoords: MapCoords) => {
@@ -175,7 +230,7 @@ export default function ExpenseLocationPicker({
         setPermissionState(res.permission);
 
         if (res.coords) {
-          loadNearbyForCoords(res.coords.latitude, res.coords.longitude);
+          loadNearbyForCoords(res.coords.latitude, res.coords.longitude, selectedCategory, true);
         }
 
         if (res.primary) {
@@ -207,7 +262,7 @@ export default function ExpenseLocationPicker({
         }
       }
     },
-    [loadNearbyForCoords, onSelectLocation]
+    [loadNearbyForCoords, onSelectLocation, selectedCategory]
   );
 
   // Auto-detect on mount when enabled and no existing location is already loaded
@@ -258,8 +313,11 @@ export default function ExpenseLocationPicker({
       }
 
       setPickerVisible(true);
+      if (initialCoords) {
+        loadNearbyForCoords(initialCoords.latitude, initialCoords.longitude, selectedCategory);
+      }
     },
-    [coords, gpsPrimary, locationName, selectedDetails, resolvePinAddress]
+    [coords, gpsPrimary, locationName, selectedDetails, resolvePinAddress, loadNearbyForCoords, selectedCategory]
   );
 
   // Refresh recent places whenever picker opens
@@ -324,10 +382,12 @@ export default function ExpenseLocationPicker({
   const handleMapRegionComplete = useCallback(
     (nextCoords: MapCoords) => {
       setHasMovedPin(true);
+      setHighlightedPoi(null);
       setPinCoords(nextCoords);
       resolvePinAddress(nextCoords);
+      loadNearbyForCoords(nextCoords.latitude, nextCoords.longitude, selectedCategory);
     },
-    [resolvePinAddress]
+    [resolvePinAddress, loadNearbyForCoords, selectedCategory]
   );
 
   const handleConfirmPin = () => {
@@ -413,14 +473,15 @@ export default function ExpenseLocationPicker({
   const mergedNearbyInSheet = useMemo(() => {
     const seen = new Set<string>();
     const list: LocationSelection[] = [];
-    for (const item of [...nearbyPlaces, ...gpsCandidates]) {
+    const base = selectedCategory === 'all' ? [...nearbyPlaces, ...gpsCandidates] : [...nearbyPlaces];
+    for (const item of base) {
       const k = item.label.trim().toLowerCase();
       if (!k || seen.has(k)) continue;
       seen.add(k);
       list.push(item);
     }
     return list;
-  }, [nearbyPlaces, gpsCandidates]);
+  }, [nearbyPlaces, gpsCandidates, selectedCategory]);
 
   const activeTitle = useMemo(() => {
     if (selectedDetails && selectedDetails.label === locationName) {
@@ -456,10 +517,18 @@ export default function ExpenseLocationPicker({
 
   const renderSuggestionRow = (item: LocationSelection, idx: number, prefix: string) => {
     const isCurrent = Boolean(
-      locationName && locationName.trim().toLowerCase() === item.label.trim().toLowerCase()
+      (highlightedPoi && highlightedPoi.label.trim().toLowerCase() === item.label.trim().toLowerCase()) ||
+        (locationName && locationName.trim().toLowerCase() === item.label.trim().toLowerCase())
     );
     const dist = formatDistanceMeters(item.distanceMeters);
     const iconName = getPlaceIconName(item.placeType) as any;
+    const cat = getPlaceCategory(item.placeType);
+    const catColor = cat !== 'all' ? getPlaceCategoryColor(item.placeType) : colors.primary;
+    const catLabel = cat !== 'all' ? getPlaceCategoryLabel(item.placeType) : null;
+    const subtitleText =
+      catLabel && item.subtitle && !item.subtitle.toLowerCase().includes(catLabel.toLowerCase().split(' ')[0])
+        ? `${catLabel} • ${item.subtitle}`
+        : item.subtitle || catLabel || '';
 
     return (
       <TouchableOpacity
@@ -477,13 +546,13 @@ export default function ExpenseLocationPicker({
         <View
           style={[
             styles.sheetItemIconBox,
-            { backgroundColor: isCurrent ? colors.primary : colors.inputBackground },
+            { backgroundColor: isCurrent ? catColor : `${catColor}1F` },
           ]}
         >
           <Ionicons
             name={iconName}
             size={17}
-            color={isCurrent ? primaryBtnFg : colors.primary}
+            color={isCurrent ? '#FFFFFF' : catColor}
           />
         </View>
 
@@ -494,12 +563,12 @@ export default function ExpenseLocationPicker({
           >
             {item.title}
           </Text>
-          {Boolean(item.subtitle) && (
+          {Boolean(subtitleText) && (
             <Text
               style={[styles.sheetItemSub, { color: colors.textSecondary, fontSize: sf(11.5) }]}
               numberOfLines={1}
             >
-              {item.subtitle}
+              {subtitleText}
             </Text>
           )}
         </View>
@@ -942,6 +1011,49 @@ export default function ExpenseLocationPicker({
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
           >
+            {/* Category Filter Chips (Cafes, Food, Petrol, Hotels, etc.) */}
+            {searchQuery.trim().length < 2 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.categoryChipsScroll}
+                style={styles.categoryChipsWrap}
+              >
+                {PLACE_CATEGORIES.map(cat => {
+                  const active = selectedCategory === cat.id;
+                  return (
+                    <TouchableOpacity
+                      key={cat.id}
+                      style={[
+                        styles.categoryChip,
+                        {
+                          backgroundColor: active ? cat.color : colors.inputBackground,
+                          borderColor: active ? cat.color : colors.border,
+                        },
+                      ]}
+                      onPress={() => handleSelectCategory(cat.id)}
+                      activeOpacity={0.78}
+                    >
+                      <Ionicons
+                        name={cat.icon as any}
+                        size={12.5}
+                        color={active ? '#FFFFFF' : cat.color}
+                      />
+                      <Text
+                        style={[
+                          styles.categoryChipText,
+                          { color: active ? '#FFFFFF' : colors.text, fontSize: sf(11.5) },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {cat.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            )}
+
             {/* Interactive Map Section (visible when not actively searching) */}
             {searchQuery.trim().length < 2 && showMapInSheet && (
               <View style={styles.sheetMapSection}>
@@ -968,8 +1080,75 @@ export default function ExpenseLocationPicker({
                           recenterPin: true,
                         })
                       }
+                      renderOverlay={({ width, height, project }) =>
+                        nearbyPlaces.slice(0, 14).map((poi, idx) => {
+                          if (poi.latitude === null || poi.longitude === null) return null;
+                          const pt = project({ latitude: poi.latitude, longitude: poi.longitude });
+                          if (!pt || pt.x < -16 || pt.x > width + 16 || pt.y < -16 || pt.y > height + 16) {
+                            return null;
+                          }
+                          const isSelected = Boolean(
+                            highlightedPoi && highlightedPoi.label === poi.label
+                          );
+                          const color = getPlaceCategoryColor(poi.placeType);
+                          const icon = getPlaceIconName(poi.placeType) as any;
+                          const size = isSelected ? 28 : 22;
+                          return (
+                            <TouchableOpacity
+                              key={`poi_pin_${poi.label}_${idx}`}
+                              style={[
+                                styles.mapPoiMarker,
+                                {
+                                  left: pt.x - size / 2,
+                                  top: pt.y - size / 2,
+                                  zIndex: isSelected ? 30 : 10,
+                                },
+                              ]}
+                              onPress={() => handleTapMapPoi(poi)}
+                              activeOpacity={0.85}
+                              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                            >
+                              {isSelected && (
+                                <View
+                                  style={[
+                                    styles.mapPoiLabelPill,
+                                    {
+                                      backgroundColor: isDark
+                                        ? 'rgba(15, 23, 42, 0.92)'
+                                        : 'rgba(255, 255, 255, 0.96)',
+                                      borderColor: color,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[styles.mapPoiLabelText, { color: colors.text, fontSize: sf(10) }]}
+                                    numberOfLines={1}
+                                  >
+                                    {poi.title}
+                                  </Text>
+                                </View>
+                              )}
+                              <View
+                                style={[
+                                  styles.mapPoiDot,
+                                  {
+                                    width: size,
+                                    height: size,
+                                    borderRadius: size / 2,
+                                    backgroundColor: color,
+                                    borderColor: '#FFFFFF',
+                                    borderWidth: isSelected ? 2.5 : 1.5,
+                                  },
+                                ]}
+                              >
+                                <Ionicons name={icon} size={isSelected ? 14 : 11} color="#FFFFFF" />
+                              </View>
+                            </TouchableOpacity>
+                          );
+                        })
+                      }
                     >
-                      {!hasMovedPin && (
+                      {!hasMovedPin && !highlightedPoi && (
                         <View
                           style={[
                             styles.mapHintPill,
@@ -984,12 +1163,18 @@ export default function ExpenseLocationPicker({
                           ]}
                           pointerEvents="none"
                         >
-                          <Ionicons name="hand-left-outline" size={11} color={colors.primary} />
+                          <Ionicons
+                            name={nearbyPlaces.length > 0 ? 'sparkles-outline' : 'hand-left-outline'}
+                            size={11}
+                            color={colors.primary}
+                          />
                           <Text
                             style={[styles.mapHintText, { color: colors.text, fontSize: sf(10.5) }]}
                             numberOfLines={1}
                           >
-                            Drag or tap to move pin
+                            {nearbyPlaces.length > 0
+                              ? 'Tap any colored pin'
+                              : 'Drag or tap to move pin'}
                           </Text>
                         </View>
                       )}
@@ -1032,7 +1217,15 @@ export default function ExpenseLocationPicker({
                           adjustsFontSizeToFit
                           minimumFontScale={0.78}
                         >
-                          {pinCandidate?.subtitle
+                          {pinCandidate?.placeType && getPlaceCategory(pinCandidate.placeType) !== 'all'
+                            ? (() => {
+                                const label = getPlaceCategoryLabel(pinCandidate.placeType);
+                                const sub = pinCandidate.subtitle || '';
+                                if (!sub || sub.toLowerCase() === label.toLowerCase()) return label;
+                                if (sub.toLowerCase().includes(label.toLowerCase().split(' ')[0])) return sub;
+                                return `${label} • ${sub}`;
+                              })()
+                            : pinCandidate?.subtitle
                             ? pinCandidate.subtitle
                             : `${pinCoords.latitude.toFixed(4)}, ${pinCoords.longitude.toFixed(4)}`}
                         </Text>
@@ -1273,9 +1466,23 @@ export default function ExpenseLocationPicker({
                         { color: colors.textSecondary, fontSize: sf(11), marginBottom: 0 },
                       ]}
                     >
-                      NEARBY PLACES & AREAS
+                      {selectedCategory === 'all'
+                        ? 'NEARBY PLACES & AREAS'
+                        : `NEARBY ${PLACE_CATEGORIES.find(c => c.id === selectedCategory)?.label.toUpperCase() || 'PLACES'}`}
                     </Text>
-                    {loadingNearby && <ActivityIndicator size="small" color={colors.primary} />}
+                    {loadingNearby ? (
+                      <ActivityIndicator size="small" color={colors.primary} />
+                    ) : mergedNearbyInSheet.length > 0 ? (
+                      <Text
+                        style={[
+                          styles.distanceBadge,
+                          { color: colors.textMuted, fontSize: sf(10.5) },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {`${mergedNearbyInSheet.length} ${mergedNearbyInSheet.length === 1 ? 'place' : 'places'}`}
+                      </Text>
+                    ) : null}
                   </View>
                   {mergedNearbyInSheet.length > 0 ? (
                     <View style={styles.sheetListGap}>
@@ -1531,6 +1738,57 @@ const styles = StyleSheet.create({
   },
   sheetMapSection: {
     marginBottom: 14,
+  },
+  categoryChipsWrap: {
+    marginBottom: 9,
+  },
+  categoryChipsScroll: {
+    gap: 6,
+    paddingRight: 8,
+    alignItems: 'center',
+  },
+  categoryChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4.5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  categoryChipText: {
+    fontWeight: '700',
+  },
+  mapPoiMarker: {
+    position: 'absolute',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mapPoiDot: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.35,
+    shadowRadius: 2.5,
+    elevation: 4,
+  },
+  mapPoiLabelPill: {
+    position: 'absolute',
+    bottom: 31,
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: 8,
+    borderWidth: 1,
+    maxWidth: 150,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.25,
+    shadowRadius: 3,
+    elevation: 5,
+  },
+  mapPoiLabelText: {
+    fontWeight: '700',
   },
   mapHintPill: {
     position: 'absolute',

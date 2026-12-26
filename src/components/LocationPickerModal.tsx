@@ -16,12 +16,16 @@ import { useResponsive } from '../theme/responsive';
 import { DraggableBottomSheet } from './DraggableBottomSheet';
 import LocationMapView from './LocationMapView';
 import {
+  computeDistanceMeters,
   detectCurrentLocation,
   fetchNearbyPlaces,
   formatDistanceMeters,
+  getPlaceCategoryColor,
   getPlaceIconName,
   getRecentLocations,
   LocationSelection,
+  PLACE_CATEGORIES,
+  PlaceCategory,
   reverseGeocodeBest,
   saveRecentLocation,
   searchPlaces,
@@ -126,6 +130,8 @@ export default function LocationPickerModal({
   const [searchResults, setSearchResults] = useState<LocationSelection[]>([]);
   const [searching, setSearching] = useState(false);
   const [nearbyPlaces, setNearbyPlaces] = useState<LocationSelection[]>([]);
+  const [nearbyCategory, setNearbyCategory] = useState<PlaceCategory>('all');
+  const [loadingNearby, setLoadingNearby] = useState(false);
   const [recentPlaces, setRecentPlaces] = useState<LocationSelection[]>([]);
 
   // Stop / Suggestion fields
@@ -138,8 +144,36 @@ export default function LocationPickerModal({
 
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pinDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPoiCenterRef = useRef<{ latitude: number; longitude: number; category: PlaceCategory } | null>(null);
   const pinReqRef = useRef(0);
   const searchReqRef = useRef(0);
+  const nearbyReqRef = useRef(0);
+
+  const loadNearby = useCallback(
+    async (lat: number, lng: number, cat: PlaceCategory = 'all', force = false) => {
+      const prev = lastPoiCenterRef.current;
+      if (
+        !force &&
+        prev &&
+        prev.category === cat &&
+        computeDistanceMeters(prev.latitude, prev.longitude, lat, lng) < 180
+      ) {
+        return;
+      }
+      lastPoiCenterRef.current = { latitude: lat, longitude: lng, category: cat };
+      const reqId = ++nearbyReqRef.current;
+      setLoadingNearby(true);
+      try {
+        const res = await fetchNearbyPlaces(lat, lng, 14, { category: cat });
+        if (nearbyReqRef.current === reqId) setNearbyPlaces(res);
+      } catch {
+        // Non-blocking fallback
+      } finally {
+        if (nearbyReqRef.current === reqId) setLoadingNearby(false);
+      }
+    },
+    []
+  );
 
   const quickDates = useMemo(() => buildQuickDates(), []);
 
@@ -170,6 +204,9 @@ export default function LocationPickerModal({
         longitude: c.longitude,
         source: 'map',
       });
+      if (!isViewer) {
+        loadNearby(c.latitude, c.longitude, 'all', true);
+      }
     } else {
       setCustomName('');
       setSelected(null);
@@ -188,16 +225,14 @@ export default function LocationPickerModal({
                 setSelected(res.primary);
                 setCustomName(prev => prev || res.primary!.title);
               }
-              fetchNearbyPlaces(res.coords.latitude, res.coords.longitude, 6)
-                .then(setNearbyPlaces)
-                .catch(() => {});
+              loadNearby(res.coords.latitude, res.coords.longitude, 'all', true);
             }
           })
           .catch(() => {})
           .finally(() => setRecentering(false));
       }
     }
-  }, [visible, initialLocation, isViewer]);
+  }, [visible, initialLocation, isViewer, loadNearby]);
 
   useEffect(() => {
     return () => {
@@ -239,13 +274,20 @@ export default function LocationPickerModal({
     if (item.latitude !== null && item.longitude !== null) {
       setCoords({ latitude: item.latitude, longitude: item.longitude });
       setZoom(PICKER_MAP_ZOOM);
+      loadNearby(item.latitude, item.longitude, nearbyCategory);
     }
+  };
+
+  const handleSelectNearbyCategory = (cat: PlaceCategory) => {
+    setNearbyCategory(cat);
+    loadNearby(coords.latitude, coords.longitude, cat, true);
   };
 
   const handleRegionComplete = useCallback(
     (next: MapCoords) => {
       if (isViewer) return;
       setCoords(next);
+      loadNearby(next.latitude, next.longitude, nearbyCategory);
       if (pinDebounceRef.current) clearTimeout(pinDebounceRef.current);
       const reqId = ++pinReqRef.current;
       setResolvingPin(true);
@@ -273,7 +315,7 @@ export default function LocationPickerModal({
         }
       }, 360);
     },
-    [isViewer]
+    [isViewer, loadNearby, nearbyCategory]
   );
 
   const handleUseMyGps = async () => {
@@ -287,9 +329,7 @@ export default function LocationPickerModal({
           setSelected(res.primary);
           setCustomName(res.primary.title || res.primary.label);
         }
-        fetchNearbyPlaces(res.coords.latitude, res.coords.longitude, 6)
-          .then(setNearbyPlaces)
-          .catch(() => {});
+        loadNearby(res.coords.latitude, res.coords.longitude, nearbyCategory, true);
       }
     } finally {
       setRecentering(false);
@@ -517,6 +557,51 @@ export default function LocationPickerModal({
           </View>
         )}
 
+        {/* Category Filter Chips (Cafes, Food, Petrol, Hotels, etc.) */}
+        {!isViewer && searchResults.length === 0 && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: 6, paddingRight: 6, alignItems: 'center' }}
+          >
+            {PLACE_CATEGORIES.map(cat => {
+              const active = nearbyCategory === cat.id;
+              return (
+                <TouchableOpacity
+                  key={cat.id}
+                  style={[
+                    styles.poiCatChip,
+                    {
+                      backgroundColor: active ? cat.color : colors.inputBackground,
+                      borderColor: active ? cat.color : colors.border,
+                    },
+                  ]}
+                  onPress={() => handleSelectNearbyCategory(cat.id)}
+                  activeOpacity={0.78}
+                >
+                  <Ionicons
+                    name={cat.icon as any}
+                    size={12.5}
+                    color={active ? '#FFFFFF' : cat.color}
+                  />
+                  <Text
+                    style={[
+                      styles.poiCatChipText,
+                      { color: active ? '#FFFFFF' : colors.text, fontSize: sf(11.5) },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {cat.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+            {loadingNearby && (
+              <ActivityIndicator size="small" color={colors.primary} style={{ marginLeft: 4 }} />
+            )}
+          </ScrollView>
+        )}
+
         {/* Interactive Map */}
         <View>
           <LocationMapView
@@ -534,6 +619,80 @@ export default function LocationPickerModal({
             onRegionChangeComplete={isViewer ? undefined : handleRegionComplete}
             onRecenterPress={isViewer ? undefined : handleUseMyGps}
             onInteractionChange={setMapDragging}
+            renderOverlay={
+              isViewer
+                ? undefined
+                : ({ width, height, project }) =>
+                    nearbyPlaces.slice(0, 14).map((poi, idx) => {
+                      if (poi.latitude === null || poi.longitude === null) return null;
+                      const pt = project({ latitude: poi.latitude, longitude: poi.longitude });
+                      if (!pt || pt.x < -16 || pt.x > width + 16 || pt.y < -16 || pt.y > height + 16) {
+                        return null;
+                      }
+                      const isSel = Boolean(selected && selected.label === poi.label);
+                      const color = getPlaceCategoryColor(poi.placeType);
+                      const icon = getPlaceIconName(poi.placeType) as any;
+                      const sz = isSel ? 28 : 22;
+                      return (
+                        <TouchableOpacity
+                          key={`modal_poi_${poi.label}_${idx}`}
+                          style={[
+                            styles.mapPoiMarker,
+                            {
+                              left: pt.x - sz / 2,
+                              top: pt.y - sz / 2,
+                              zIndex: isSel ? 30 : 10,
+                            },
+                          ]}
+                          onPress={() => {
+                            setSelected({ ...poi, source: 'nearby' });
+                            setCustomName(poi.title || poi.label);
+                            if (poi.latitude !== null && poi.longitude !== null) {
+                              setCoords({ latitude: poi.latitude, longitude: poi.longitude });
+                            }
+                          }}
+                          activeOpacity={0.85}
+                          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                        >
+                          {isSel && (
+                            <View
+                              style={[
+                                styles.mapPoiLabelPill,
+                                {
+                                  backgroundColor: isDark
+                                    ? 'rgba(15, 23, 42, 0.92)'
+                                    : 'rgba(255, 255, 255, 0.96)',
+                                  borderColor: color,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[styles.mapPoiLabelText, { color: colors.text, fontSize: sf(10) }]}
+                                numberOfLines={1}
+                              >
+                                {poi.title}
+                              </Text>
+                            </View>
+                          )}
+                          <View
+                            style={[
+                              styles.mapPoiDot,
+                              {
+                                width: sz,
+                                height: sz,
+                                borderRadius: sz / 2,
+                                backgroundColor: color,
+                                borderColor: '#FFFFFF',
+                                borderWidth: isSel ? 2.5 : 1.5,
+                              },
+                            ]}
+                          >
+                            <Ionicons name={icon} size={isSel ? 14 : 11} color="#FFFFFF" />
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })
+            }
           />
           {!isViewer && (
             <View style={[styles.pinStatusRow, { backgroundColor: colors.inputBackground, borderColor: colors.border }]}>
@@ -956,6 +1115,49 @@ const styles = StyleSheet.create({
   },
   quickChipText: {
     fontWeight: '600',
+  },
+  poiCatChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4.5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  poiCatChipText: {
+    fontWeight: '700',
+  },
+  mapPoiMarker: {
+    position: 'absolute',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mapPoiDot: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.35,
+    shadowRadius: 2.5,
+    elevation: 4,
+  },
+  mapPoiLabelPill: {
+    position: 'absolute',
+    bottom: 31,
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: 8,
+    borderWidth: 1,
+    maxWidth: 150,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.25,
+    shadowRadius: 3,
+    elevation: 5,
+  },
+  mapPoiLabelText: {
+    fontWeight: '700',
   },
   fieldLabel: {
     fontWeight: '600',
