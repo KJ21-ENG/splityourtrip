@@ -91,17 +91,27 @@ describe('mapTiles Web Mercator helpers', () => {
     expect(xs).toContain(0);
   });
 
-  test('returns dark/light CartoDB URLs and OSM fallback URL', () => {
-    expect(getTileUrl(15, 23012, 14394, true, true)).toBe(
-      'https://basemaps.cartocdn.com/dark_all/15/23012/14394@2x.png'
+  test('returns no-key OSM URLs by default and keyed CartoDB URLs when API key is provided', () => {
+    expect(getTileUrl(15, 23012, 14394, true, true, '')).toBe(
+      'https://tile.openstreetmap.org/15/23012/14394.png'
     );
-    expect(getTileUrl(15, 23012, 14394, false, true)).toBe(
-      'https://basemaps.cartocdn.com/rastertiles/voyager/15/23012/14394@2x.png'
+    expect(getTileUrl(15, 23012, 14394, false, true, '')).toBe(
+      'https://tile.openstreetmap.org/15/23012/14394.png'
     );
-    expect(getTileUrl(15, 23012, 14394, false, false)).toBe(
-      'https://basemaps.cartocdn.com/rastertiles/voyager/15/23012/14394.png'
+    expect(getOsmFallbackTileUrl(15, 23012, 14394, '')).toBe(
+      'https://tile.openstreetmap.de/15/23012/14394.png'
     );
-    expect(getOsmFallbackTileUrl(15, 23012, 14394)).toBe(
+
+    expect(getTileUrl(15, 23012, 14394, true, true, 'test-key')).toBe(
+      'https://basemaps.cartocdn.com/dark_all/15/23012/14394@2x.png?key=test-key'
+    );
+    expect(getTileUrl(15, 23012, 14394, false, true, 'test-key')).toBe(
+      'https://basemaps.cartocdn.com/rastertiles/voyager/15/23012/14394@2x.png?key=test-key'
+    );
+    expect(getTileUrl(15, 23012, 14394, false, false, 'test-key')).toBe(
+      'https://basemaps.cartocdn.com/rastertiles/voyager/15/23012/14394.png?key=test-key'
+    );
+    expect(getOsmFallbackTileUrl(15, 23012, 14394, 'test-key')).toBe(
       'https://tile.openstreetmap.org/15/23012/14394.png'
     );
   });

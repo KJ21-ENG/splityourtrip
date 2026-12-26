@@ -3,6 +3,10 @@ export const MIN_MAP_ZOOM = 3;
 export const MAX_MAP_ZOOM = 18;
 export const DEFAULT_MAP_ZOOM = 15;
 export const PICKER_MAP_ZOOM = 16;
+export const MAP_TILE_USER_AGENT = 'SplitYourTrip/1.0 (expense-location-picker)';
+export const TILE_REQUEST_HEADERS: Record<string, string> = {
+  'User-Agent': MAP_TILE_USER_AGENT,
+};
 
 const MAX_MERCATOR_LAT = 85.05112878;
 
@@ -133,14 +137,44 @@ export function getVisibleTiles(
   return tiles;
 }
 
-export function getTileUrl(z: number, x: number, y: number, isDark: boolean, retina = true): string {
-  const style = isDark ? 'dark_all' : 'rastertiles/voyager';
-  const suffix = retina ? '@2x' : '';
-  return `https://basemaps.cartocdn.com/${style}/${z}/${x}/${y}${suffix}.png`;
+export function getCartoApiKey(): string {
+  const key = process.env.EXPO_PUBLIC_CARTO_API_KEY;
+  return typeof key === 'string' ? key.trim() : '';
 }
 
-export function getOsmFallbackTileUrl(z: number, x: number, y: number): string {
+export function hasCartoApiKey(cartoApiKey?: string): boolean {
+  const key = (cartoApiKey !== undefined ? cartoApiKey : getCartoApiKey()).trim();
+  return key.length > 0;
+}
+
+export function getTileUrl(
+  z: number,
+  x: number,
+  y: number,
+  isDark: boolean,
+  retina = true,
+  cartoApiKey?: string
+): string {
+  const key = (cartoApiKey !== undefined ? cartoApiKey : getCartoApiKey()).trim();
+  if (key) {
+    const style = isDark ? 'dark_all' : 'rastertiles/voyager';
+    const suffix = retina ? '@2x' : '';
+    return `https://basemaps.cartocdn.com/${style}/${z}/${x}/${y}${suffix}.png?key=${encodeURIComponent(key)}`;
+  }
   return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+}
+
+export function getOsmFallbackTileUrl(
+  z: number,
+  x: number,
+  y: number,
+  cartoApiKey?: string
+): string {
+  const key = (cartoApiKey !== undefined ? cartoApiKey : getCartoApiKey()).trim();
+  if (key) {
+    return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+  }
+  return `https://tile.openstreetmap.de/${z}/${x}/${y}.png`;
 }
 
 export function coordsEqualApprox(

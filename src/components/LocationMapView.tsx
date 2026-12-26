@@ -5,6 +5,7 @@ import {
   Image,
   LayoutChangeEvent,
   PanResponder,
+  Platform,
   StyleProp,
   StyleSheet,
   Text,
@@ -21,11 +22,13 @@ import {
   getOsmFallbackTileUrl,
   getTileUrl,
   getVisibleTiles,
+  hasCartoApiKey,
   latLngToWorldPixel,
   MapCoords,
   MAX_MAP_ZOOM,
   MIN_MAP_ZOOM,
   offsetCoordsByPixels,
+  TILE_REQUEST_HEADERS,
   TILE_SIZE,
 } from '../services/mapTiles';
 
@@ -301,6 +304,10 @@ export default function LocationMapView({
     return pt ? { left: pt.x, top: pt.y } : null;
   }, [markerCoords, project]);
 
+  const usingCarto = hasCartoApiKey();
+  const applyDarkOsmFilter = isDark && !usingCarto;
+  const tileSourceHeaders = Platform.OS === 'web' ? undefined : TILE_REQUEST_HEADERS;
+
   const mapBg = isDark ? '#1B222C' : '#E8EDF2';
   const controlBg = isDark ? 'rgba(20, 26, 36, 0.88)' : 'rgba(255, 255, 255, 0.92)';
   const controlBorder = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.12)';
@@ -327,18 +334,25 @@ export default function LocationMapView({
           {
             transform: [{ translateX: panDelta.dx }, { translateY: panDelta.dy }],
           },
+          applyDarkOsmFilter && Platform.OS === 'web'
+            ? ({ filter: 'invert(0.92) hue-rotate(180deg) brightness(0.92) contrast(0.92)' } as any)
+            : null,
         ]}
         pointerEvents="none"
       >
         {visibleTiles.map(tile => {
-          const useOsm = Boolean(fallbackTiles[tile.key]);
-          const uri = useOsm
+          const useFallback = Boolean(fallbackTiles[tile.key]);
+          const uri = useFallback
             ? getOsmFallbackTileUrl(tile.z, tile.x, tile.y)
             : getTileUrl(tile.z, tile.x, tile.y, isDark, true);
+          const source =
+            tileSourceHeaders && !(usingCarto && !useFallback)
+              ? { uri, headers: tileSourceHeaders }
+              : { uri };
           return (
             <Image
               key={tile.key}
-              source={{ uri }}
+              source={source}
               style={[
                 styles.tile,
                 {
@@ -349,7 +363,7 @@ export default function LocationMapView({
               resizeMode="cover"
               fadeDuration={0}
               onError={() => {
-                if (!useOsm) {
+                if (!useFallback) {
                   setFallbackTiles(prev => (prev[tile.key] ? prev : { ...prev, [tile.key]: true }));
                 }
               }}
@@ -357,6 +371,11 @@ export default function LocationMapView({
           );
         })}
       </View>
+
+      {/* Subtle dark-mode dim scrim when rendering light OSM tiles on native */}
+      {applyDarkOsmFilter && Platform.OS !== 'web' && (
+        <View style={[StyleSheet.absoluteFill, styles.darkOsmScrim]} pointerEvents="none" />
+      )}
 
       {/* SVG Polylines Layer (renders routes in geographic lockstep) */}
       {polylines && polylines.length > 0 && size.width > 0 && size.height > 0 && (
@@ -582,6 +601,9 @@ const styles = StyleSheet.create({
     position: 'absolute',
     width: TILE_SIZE + 0.5,
     height: TILE_SIZE + 0.5,
+  },
+  darkOsmScrim: {
+    backgroundColor: 'rgba(15, 23, 42, 0.24)',
   },
   pinOverlay: {
     ...StyleSheet.absoluteFillObject,
