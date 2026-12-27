@@ -1,4 +1,6 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import { searchContacts } from '../services/contactSearch';
+import { ledgerKind } from '../services/tripIdentity';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -40,7 +42,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const { trips, createTrip, addMember, findOrCreateFriendSplitTrip, getOrCreatePersonalTrip, isLoading: tripsLoading } = useTripStore();
-  const { contacts, deviceContacts, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
+  const { contacts, deviceContacts, hasPermission, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
   const { user, profile } = useAuthStore();
 
   const [step, setStep] = useState<StepMode>('choose_type');
@@ -48,6 +50,8 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   const [isProcessing, setIsProcessing] = useState(false);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [showBillScanner, setShowBillScanner] = useState(false);
+  const [isScannerTransitioning, setIsScannerTransitioning] = useState(false);
+  const scannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Inline Add Contact State
   const [showInlineAddContact, setShowInlineAddContact] = useState(false);
@@ -61,6 +65,15 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
 
   const [friendsVisibleCount, setFriendsVisibleCount] = useState(PAGE_SIZE);
   const [loadingMoreFriends, setLoadingMoreFriends] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (scannerTimerRef.current) {
+        clearTimeout(scannerTimerRef.current);
+        scannerTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setTripsVisibleCount(PAGE_SIZE);
@@ -88,13 +101,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   const groupTripsOnly = useMemo(() => {
     const seenIds = new Set<string>();
     return trips.filter(t => {
-      if (
-        t.trip_type === 'friend_split' ||
-        (t as any).is_friend_split ||
-        t.name.toLowerCase().startsWith('split with ')
-      ) {
-        return false;
-      }
+      if (!['group','trip'].includes(ledgerKind(t)) || (t.status && t.status !== 'active')) return false;
       if (seenIds.has(t.id)) return false;
       seenIds.add(t.id);
       return true;
@@ -123,30 +130,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   }, [loadingMoreTrips, tripsVisibleCount, filteredTrips.length]);
 
   // Filtered friends for picker
-  const filteredFriends = useMemo(() => {
-    if (!searchQuery.trim()) return contacts;
-    const q = searchQuery.toLowerCase().trim();
-    const chatMatches = contacts.filter(
-      c =>
-        c.name.toLowerCase().includes(q) ||
-        (c.phoneNumber && c.phoneNumber.includes(q))
-    );
-    const seenPhones = new Set<string>();
-    const seenNames = new Set<string>();
-    chatMatches.forEach(c => {
-      seenNames.add(c.name.trim().toLowerCase());
-      if (c.cleanPhone) seenPhones.add(c.cleanPhone);
-    });
-
-    const deviceMatches = (deviceContacts || []).filter(dc => {
-      const name = dc.name.trim().toLowerCase();
-      if (seenNames.has(name)) return false;
-      if (dc.cleanPhone && seenPhones.has(dc.cleanPhone)) return false;
-      return name.includes(q) || (dc.phoneNumber && dc.phoneNumber.includes(q));
-    });
-
-    return [...chatMatches, ...deviceMatches];
-  }, [contacts, deviceContacts, searchQuery]);
+  const filteredFriends = useMemo(()=>searchContacts(contacts,deviceContacts,searchQuery),[contacts,deviceContacts,searchQuery]);
 
   const paginatedFriends = useMemo(
     () => filteredFriends.slice(0, friendsVisibleCount),
@@ -227,10 +211,24 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   };
 
   const handleScanBill = () => {
+    if (scannerTimerRef.current) clearTimeout(scannerTimerRef.current);
+    setIsScannerTransitioning(true);
     handleClose();
-    setTimeout(() => {
+    scannerTimerRef.current = setTimeout(() => {
+      scannerTimerRef.current = null;
       setShowBillScanner(true);
-    }, 120);
+      setIsScannerTransitioning(false);
+    }, 150);
+  };
+
+  const handleCloseBillScanner = () => {
+    if (scannerTimerRef.current) clearTimeout(scannerTimerRef.current);
+    setIsScannerTransitioning(true);
+    setShowBillScanner(false);
+    scannerTimerRef.current = setTimeout(() => {
+      scannerTimerRef.current = null;
+      setIsScannerTransitioning(false);
+    }, 340);
   };
 
   const handleOpenVoiceExpense = () => {
@@ -240,7 +238,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
     }, 120);
   };
 
-  if (!visible && !showBillScanner) return null;
+  if (!visible && !showBillScanner && !isScannerTransitioning) return null;
 
   return (
     <>
@@ -282,7 +280,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                 : 'Split with a Friend'}
             </Text>
 
-            <TouchableOpacity style={styles.closeButton} onPress={handleClose}>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Close expense menu" style={styles.closeButton} onPress={handleClose}>
               <Ionicons name="close" size={24} color={colors.textSecondary} />
             </TouchableOpacity>
           </View>
@@ -305,73 +303,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                 Choose how you want to split this expense:
               </Text>
 
-              {/* Option 1: In a Trip */}
-              <TouchableOpacity
-                style={[
-                  styles.choiceCard,
-                  {
-                    backgroundColor: isDark ? colors.card : '#FFFFFF',
-                    borderColor: colors.border,
-                  },
-                ]}
-                onPress={() => setStep('select_trip')}
-                activeOpacity={0.75}
-              >
-                <View
-                  style={[
-                    styles.iconCircle,
-                    {
-                      backgroundColor: isDark
-                        ? 'rgba(232, 236, 242, 0.14)'
-                        : 'rgba(43, 47, 54, 0.08)',
-                    },
-                  ]}
-                >
-                  <Ionicons name="airplane" size={22} color={colors.primary} />
-                </View>
-                <View style={styles.choiceTextContainer}>
-                  <Text style={[styles.choiceTitle, { color: colors.text }]}>
-                    Add to a Trip
-                  </Text>
-                  <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
-                    Split among members of a group trip ({groupTripsOnly.length} active {groupTripsOnly.length === 1 ? 'trip' : 'trips'})
-                  </Text>
-                </View>
-                <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-              </TouchableOpacity>
-
-              {/* Option 2: Single User / Friend */}
-              <TouchableOpacity
-                style={[
-                  styles.choiceCard,
-                  {
-                    backgroundColor: isDark ? colors.card : '#FFFFFF',
-                    borderColor: colors.border,
-                  },
-                ]}
-                onPress={() => {
-                  setStep('select_friend');
-                  if (contacts.length === 0) {
-                    initContacts();
-                  }
-                }}
-                activeOpacity={0.75}
-              >
-                <View style={[styles.iconCircle, { backgroundColor: colors.successBg }]}>
-                  <Ionicons name="person-add" size={22} color={colors.success} />
-                </View>
-                <View style={styles.choiceTextContainer}>
-                  <Text style={[styles.choiceTitle, { color: colors.text }]}>
-                    Split with a Friend / Single User
-                  </Text>
-                  <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
-                    Direct 1-on-1 split with a contact or friend
-                  </Text>
-                </View>
-                <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-              </TouchableOpacity>
-
-              {/* Option: Personal Expense (You) */}
+              {/* Option 1: Personal Expense (You) — Always on top */}
               <TouchableOpacity
                 style={[
                   styles.choiceCard,
@@ -409,7 +341,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                   <Ionicons name="person" size={22} color={isDark ? '#E8ECF2' : '#2B2F36'} />
                 </View>
                 <View style={styles.choiceTextContainer}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <Text style={[styles.choiceTitle, { color: colors.text }]}>
                       Personal Expense (You)
                     </Text>
@@ -430,6 +362,72 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                   </View>
                   <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
                     Track an expense spent on yourself (not split)
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+              </TouchableOpacity>
+
+              {/* Option 2: In a Trip */}
+              <TouchableOpacity
+                style={[
+                  styles.choiceCard,
+                  {
+                    backgroundColor: isDark ? colors.card : '#FFFFFF',
+                    borderColor: colors.border,
+                  },
+                ]}
+                onPress={() => setStep('select_trip')}
+                activeOpacity={0.75}
+              >
+                <View
+                  style={[
+                    styles.iconCircle,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(232, 236, 242, 0.14)'
+                        : 'rgba(43, 47, 54, 0.08)',
+                    },
+                  ]}
+                >
+                  <Ionicons name="airplane" size={22} color={colors.primary} />
+                </View>
+                <View style={styles.choiceTextContainer}>
+                  <Text style={[styles.choiceTitle, { color: colors.text }]}>
+                    Add to a Group or Trip
+                  </Text>
+                  <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
+                    Split with members of a group or trip
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+              </TouchableOpacity>
+
+              {/* Option 3: Single User / Friend */}
+              <TouchableOpacity
+                style={[
+                  styles.choiceCard,
+                  {
+                    backgroundColor: isDark ? colors.card : '#FFFFFF',
+                    borderColor: colors.border,
+                  },
+                ]}
+                onPress={() => {
+                  setStep('select_friend');
+                  if (contacts.length === 0) {
+                    initContacts();
+                  }
+                }}
+                activeOpacity={0.75}
+              >
+                <View style={[styles.iconCircle, { backgroundColor: colors.successBg }]}>
+                  <Ionicons name="person-add" size={22} color={colors.success} />
+                </View>
+                <View style={styles.choiceTextContainer}>
+                  <Text style={[styles.choiceTitle, { color: colors.text }]}>
+                    Split with a Friend / Single User
+                  </Text>
+                  <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
+                    Direct 1-on-1 split with a contact or friend
                   </Text>
                 </View>
                 <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
@@ -675,7 +673,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                       </View>
                       <View style={{ flex: 1 }}>
                         <Text style={[styles.itemTitle, { color: colors.text }]}>
-                          {trip.name}
+                          {ledgerKind(trip)==='group' ? 'Group' : 'Trip'} · {trip.name}
                         </Text>
                         <Text style={[styles.itemSubtitle, { color: colors.textSecondary }]}>
                           {trip.currency || 'INR'} • {new Date(trip.created_at).toLocaleDateString()}
@@ -828,6 +826,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                 />
               </View>
 
+              {!hasPermission && <Text style={{color:colors.primary,padding:10}} onPress={()=>initContacts(true)}>Allow phone contacts</Text>}
               {isProcessing || (contactsLoading && paginatedFriends.length === 0) ? (
                 <View style={styles.emptyContainer}>
                   <ActivityIndicator size="large" color={colors.primary} />
@@ -949,7 +948,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
       </DraggableBottomSheet>
     <BillScannerModal
       visible={showBillScanner}
-      onClose={() => setShowBillScanner(false)}
+      onClose={handleCloseBillScanner}
     />
     </>
   );

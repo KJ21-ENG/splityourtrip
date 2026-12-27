@@ -1,3 +1,5 @@
+import PrivateImage from '../../../src/components/PrivateImage';
+import { ledgerKind } from '../../../src/services/tripIdentity';
 import React, { useState } from 'react';
 import {
   View,
@@ -8,18 +10,15 @@ import {
   ScrollView,
   ActivityIndicator,
   Keyboard,
-  Switch,
   Alert,
   Platform,
   Image,
   KeyboardAvoidingView,
-  Linking,
   BackHandler,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import * as Location from 'expo-location';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import { useTripStore, findMyMember } from '../../../src/features/trips/useTripStore';
@@ -27,6 +26,7 @@ import { useAuthStore } from '../../../src/features/auth/useAuthStore';
 import { PaymentMode, SplitType, TripMember } from '../../../src/types/database';
 import { theme } from '../../../src/theme/colors';
 import { useTheme } from '../../../src/theme/useThemeStore';
+import { equalInputs, inputPaise, splitExact } from '../../../src/services/split';
 import { getCurrencyInfo, formatCurrencyAmount } from '../../../src/services/currency';
 import { extractPaymentFromScreenshot } from '../../../src/services/receiptOcr';
 import { AppStorage } from '../../../src/lib/storage';
@@ -34,6 +34,8 @@ import { sendAutomatedWhatsAppExpenseAlert } from '../../../src/services/whatsap
 import BillScannerModal, { ScannedBillResult } from '../../../src/components/BillScannerModal';
 import { scaleFont } from '../../../src/theme/responsive';
 import { ChangeEntityModal, SelectedEntity } from '../../../src/components/ChangeEntityModal';
+import ExpenseLocationPicker from '../../../src/components/ExpenseLocationPicker';
+import { LocationSelection, saveRecentLocation } from '../../../src/services/locationService';
 
 const CATEGORIES = ['Food', 'Stay', 'Fuel', 'Tickets', 'Groceries', 'General'];
 
@@ -42,6 +44,8 @@ export default function AddExpenseScreen() {
     id,
     expenseId,
     prefillAmount,
+    prefillTitle,
+    prefillNotes,
     prefillDescription,
     prefillCategory,
     prefillReceiver,
@@ -57,6 +61,8 @@ export default function AddExpenseScreen() {
     id: string;
     expenseId?: string;
     prefillAmount?: string;
+    prefillTitle?: string;
+    prefillNotes?: string;
     prefillDescription?: string;
     prefillCategory?: string;
     prefillReceiver?: string;
@@ -83,6 +89,7 @@ export default function AddExpenseScreen() {
     updateExpense,
     moveExpenseToTrip,
     findOrCreateFriendSplitTrip,
+    getOrCreatePersonalTrip,
     loadTripDetails,
   } = useTripStore();
   const { colors, isDark } = useTheme();
@@ -112,7 +119,12 @@ export default function AddExpenseScreen() {
   const handleSelectNewEntity = async (entity: SelectedEntity) => {
     setShowChangeEntityModal(false);
     let newTripId = entity.type === 'trip' ? entity.id : '';
-    if (entity.type === 'friend' && entity.friend) {
+    if (entity.type === 'personal') {
+      const personalTrip = await getOrCreatePersonalTrip();
+      if (personalTrip) {
+        newTripId = personalTrip.id;
+      }
+    } else if (entity.type === 'friend' && entity.friend) {
       const friendTrip = await findOrCreateFriendSplitTrip(entity.friend);
       if (friendTrip) {
         newTripId = friendTrip.id;
@@ -138,6 +150,11 @@ export default function AddExpenseScreen() {
   const myMember = React.useMemo(() => {
     return findMyMember(members, user?.id, currentUserPhone);
   }, [members, user?.id, currentUserPhone]);
+
+  const orderedMembers = React.useMemo(() => {
+    if (!myMember) return members;
+    return [myMember, ...members.filter(m => m.id !== myMember.id)];
+  }, [members, myMember]);
 
   const getMemberDisplayName = React.useCallback(
     (m: TripMember) => {
@@ -166,7 +183,7 @@ export default function AddExpenseScreen() {
     const existingSpent = expenses
       .filter(e => (!e.trip_id || e.trip_id === currentTrip.id) && e.id !== expenseId && e.category !== 'settlement')
       .reduce((sum, e) => sum + (e.amount || 0), 0);
-    const newAmountPaise = Math.round((parseFloat(amountRupees) || 0) * 100);
+    const newAmountPaise = inputPaise(amountRupees) || 0;
     if (newAmountPaise <= 0) return null;
     const projectedTotal = existingSpent + newAmountPaise;
     const totalBudget = currentTrip.budget_per_person_paise * memberCount;
@@ -181,11 +198,20 @@ export default function AddExpenseScreen() {
     }
     return null;
   }, [currentTrip, members, expenses, amountRupees, expenseId]);
-  const [alternativeAmount, setAlternativeAmount] = useState<string | null>(null);
-  const [rupeeOcrMisread, setRupeeOcrMisread] = useState<boolean>(false);
-  const [rupeeOcrReason, setRupeeOcrReason] = useState<string>('');
-  const [description, setDescription] = useState(
-    existingExpense?.description || prefillDescription || ''
+  const [title, setTitle] = useState(() => {
+    if (existingExpense) return existingExpense.description || '';
+    if (prefillTitle !== undefined) return prefillTitle;
+    if (prefillNotes || prefillReceiver) return '';
+    return prefillDescription || '';
+  });
+  const [notes, setNotes] = useState(() => {
+    if (existingExpense) return existingExpense.notes || '';
+    if (prefillNotes) return prefillNotes;
+    if (prefillReceiver) return `Paid to ${prefillReceiver}`;
+    return '';
+  });
+  const [paidTo, setPaidTo] = useState(
+    existingExpense?.paid_to || prefillReceiver || ''
   );
   const [category, setCategory] = useState(
     existingExpense?.category || prefillCategory || 'Food'
@@ -247,11 +273,15 @@ export default function AddExpenseScreen() {
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Location attachment state (default: turned off)
-  const [useLocation, setUseLocation] = useState(false);
-  const [locationName, setLocationName] = useState<string | null>(null);
-  const [coords, setCoords] = useState<{ latitude: number; longitude: number } | null>(null);
-  const [fetchingLocation, setFetchingLocation] = useState(false);
+  // Location attachment state (always ON by default for new expenses)
+  const [useLocation, setUseLocation] = useState(!expenseId || Boolean(existingExpense?.location));
+  const [locationName, setLocationName] = useState<string | null>(existingExpense?.location || null);
+  const [coords, setCoords] = useState<{ latitude: number; longitude: number } | null>(
+    existingExpense?.latitude && existingExpense?.longitude
+      ? { latitude: Number(existingExpense.latitude), longitude: Number(existingExpense.longitude) }
+      : null
+  );
+  const [selectedLocationMeta, setSelectedLocationMeta] = useState<LocationSelection | null>(null);
 
   // Ticket / Receipt / Document attachment state
   const initialAttachment =
@@ -292,14 +322,12 @@ export default function AddExpenseScreen() {
           params: {
             imageUri: attachmentUri || paramAttachmentUri || '',
             amount: amountRupees,
-            description: description,
+            title: title,
+            description: notes || title,
             category: category,
             receiverName: prefillReceiver || '',
             detectedApp: detectedApp || paramPaymentApp || '',
             upiTxnId: upiTxnId || paramUpiTxnId || '',
-            alternativeAmount: alternativeAmount || '',
-            rupeeOcrMisread: rupeeOcrMisread ? 'true' : 'false',
-            rupeeOcrReason: rupeeOcrReason || '',
           },
         });
       }
@@ -318,16 +346,14 @@ export default function AddExpenseScreen() {
     attachmentUri,
     paramAttachmentUri,
     amountRupees,
-    description,
+    title,
+    notes,
     category,
     prefillReceiver,
     detectedApp,
     paramPaymentApp,
     upiTxnId,
     paramUpiTxnId,
-    alternativeAmount,
-    rupeeOcrMisread,
-    rupeeOcrReason,
     id,
   ]);
 
@@ -345,25 +371,17 @@ export default function AddExpenseScreen() {
   }, [fromShare, handleBackAction]);
 
   const handleScanComplete = (scanned: ScannedBillResult) => {
+    setAmountRupees(scanned.amount || '');
     if (scanned.amount) {
-      setAmountRupees(scanned.amount);
-      if (scanned.alternativeAmount) {
-        setAlternativeAmount(scanned.alternativeAmount);
-        setRupeeOcrMisread(Boolean(scanned.rupeeOcrMisread));
-        setRupeeOcrReason(scanned.rupeeOcrReason || '');
-      }
       if (splitType === 'custom' && selectedParticipants.length > 0) {
-        const num = parseFloat(scanned.amount) || 0;
-        const per = (num / selectedParticipants.length).toFixed(2);
-        const autoMap: Record<string, string> = {};
-        selectedParticipants.forEach(pId => {
-          autoMap[pId] = per;
-        });
-        setCustomAmounts(autoMap);
+        setCustomAmounts(equalInputs(inputPaise(String(scanned.amount)) || 0, selectedParticipants));
       }
     }
-    if (scanned.description) {
-      setDescription(scanned.description);
+    if (scanned.receiverName) {
+      setPaidTo(scanned.receiverName);
+      setNotes(`Paid to ${scanned.receiverName}`);
+    } else if (scanned.description) {
+      setNotes(scanned.description);
     }
     if (scanned.category) {
       setCategory(scanned.category);
@@ -384,33 +402,6 @@ export default function AddExpenseScreen() {
     }
   };
 
-  const effectiveAltAmount =
-    alternativeAmount ||
-    (amountRupees.startsWith('7') &&
-    parseFloat(amountRupees) >= 710 &&
-    parseFloat(amountRupees.slice(1)) >= 10
-      ? amountRupees.slice(1)
-      : null);
-
-  const handleToggleRupeeOcrAmount = () => {
-    if (!effectiveAltAmount) return;
-    const current = amountRupees;
-    const next = effectiveAltAmount;
-    setAmountRupees(next);
-    setAlternativeAmount(current);
-    setRupeeOcrMisread(prev => !prev);
-
-    if (splitType === 'custom' && selectedParticipants.length > 0) {
-      const num = parseFloat(next) || 0;
-      const per = (num / selectedParticipants.length).toFixed(2);
-      const autoMap: Record<string, string> = {};
-      selectedParticipants.forEach(pId => {
-        autoMap[pId] = per;
-      });
-      setCustomAmounts(autoMap);
-    }
-  };
-
   const handleScanReceipt = () => {
     setShowBillScanner(true);
   };
@@ -428,15 +419,11 @@ export default function AddExpenseScreen() {
           text: 'Choose from Gallery',
           onPress: async () => {
             try {
-              const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-              if (!permission.granted) {
-                Alert.alert('Permission Denied', 'Please allow camera roll access to attach photos or receipts.');
-                return;
-              }
               const result = await ImagePicker.launchImageLibraryAsync({
                 mediaTypes: ImagePicker.MediaTypeOptions.Images,
                 allowsEditing: false,
                 quality: 0.8,
+                allowsMultipleSelection: false,
               });
               if (!result.canceled && result.assets && result.assets.length > 0) {
                 const asset = result.assets[0];
@@ -490,15 +477,17 @@ export default function AddExpenseScreen() {
     if (existingExpense && !hasLoadedExistingExpenseRef.current) {
       hasLoadedExistingExpenseRef.current = true;
       setAmountRupees((existingExpense.amount / 100).toString());
-      setDescription(existingExpense.description);
+      setTitle(existingExpense.description || '');
+      setNotes(existingExpense.notes || '');
+      setPaidTo(existingExpense.paid_to || '');
       setCategory(existingExpense.category || 'Food');
       setPaymentMode((existingExpense.payment_mode as PaymentMode) || 'upi');
-      setSplitType((existingExpense.split_type as SplitType) || 'equal');
+      setSplitType(existingExpense.split_type && existingExpense.split_type !== 'equal' ? 'custom' : 'equal');
       if (existingExpense.paid_by) {
         const match = members.find(
           m => m.id === existingExpense.paid_by || (m.profile_id && m.profile_id === existingExpense.paid_by)
         );
-        setPaidBy(match?.id || existingExpense.paid_by);
+        setPaidBy(match?.id || '');
       }
       const existingAttachment =
         existingExpense.attachment_url ||
@@ -544,13 +533,23 @@ export default function AddExpenseScreen() {
   React.useEffect(() => {
     if (!existingExpense) {
       if (prefillAmount) setAmountRupees(prefillAmount);
-      if (prefillDescription) setDescription(prefillDescription);
+      if (prefillTitle !== undefined) {
+        setTitle(prefillTitle);
+      } else if (!prefillNotes && !prefillReceiver && prefillDescription) {
+        setTitle(prefillDescription);
+      }
+      if (prefillNotes) {
+        setNotes(prefillNotes);
+      } else if (prefillReceiver) {
+        setNotes(`Paid to ${prefillReceiver}`);
+      }
+      if (prefillReceiver) setPaidTo(prefillReceiver);
       if (prefillCategory && CATEGORIES.includes(prefillCategory)) setCategory(prefillCategory);
       if (prefillPaymentMode && ['upi', 'cash', 'other'].includes(prefillPaymentMode.toLowerCase())) {
         setPaymentMode(prefillPaymentMode.toLowerCase() as PaymentMode);
       }
     }
-  }, [prefillAmount, prefillDescription, prefillCategory, prefillPaymentMode, existingExpense]);
+  }, [prefillAmount, prefillTitle, prefillNotes, prefillDescription, prefillReceiver, prefillCategory, prefillPaymentMode, existingExpense]);
 
   React.useEffect(() => {
     if (members.length > 0 && !existingExpense) {
@@ -563,7 +562,7 @@ export default function AddExpenseScreen() {
         if (myMember) {
           setPaidBy(myMember.id);
         } else {
-          setPaidBy(members[0].id);
+          setPaidBy('');
         }
       }
 
@@ -606,58 +605,50 @@ export default function AddExpenseScreen() {
   };
 
   // Helper calculation for custom splits
-  const parsedTotal = parseFloat(amountRupees) || 0;
-  const totalAllocatedCustom = selectedParticipants.reduce((sum, memberId) => {
-    const amt = parseFloat(customAmounts[memberId] || '0');
-    return sum + (isNaN(amt) ? 0 : amt);
-  }, 0);
-  const remainingCustom = Math.round((parsedTotal - totalAllocatedCustom) * 100) / 100;
-  const isCustomBalanced = Math.abs(remainingCustom) <= 0.05;
-
+  const parsedTotal = inputPaise(amountRupees) || 0;
+  const equalAmounts = equalInputs(parsedTotal, selectedParticipants);
+  const customShares = selectedParticipants.map(memberId => ({
+    memberId, shareAmount: inputPaise(customAmounts[memberId] ?? ''),
+  }));
+  const { valid: isCustomBalanced, diff: remainingCustom } = splitExact(customShares, parsedTotal);
   const handleAutoDistributeRemaining = () => {
-    if (selectedParticipants.length === 0 || parsedTotal <= 0) return;
-    const count = selectedParticipants.length;
-    const baseShare = Math.floor((parsedTotal / count) * 100) / 100;
-    const remainder = Math.round((parsedTotal - baseShare * count) * 100) / 100;
-
-    const newAmounts: Record<string, string> = {};
-    selectedParticipants.forEach((mId, idx) => {
-      const share = idx === 0 ? baseShare + remainder : baseShare;
-      newAmounts[mId] = share.toFixed(2);
-    });
-    setCustomAmounts(newAmounts);
+    if (parsedTotal > 0) setCustomAmounts(equalAmounts);
   };
 
   const handleCustomAmountChange = (memberId: string, val: string) => {
-    // Only allow numbers and decimal point
-    const cleaned = val.replace(/[^0-9.]/g, '');
+    // Preserve signed or malformed input for inputPaise to reject.
     setCustomAmounts(prev => ({
       ...prev,
-      [memberId]: cleaned,
+      [memberId]: val,
     }));
   };
 
   const handleSaveExpense = async () => {
-    const floatAmount = parseFloat(amountRupees);
-    if (isNaN(floatAmount) || floatAmount <= 0) {
+    const amountPaise = inputPaise(amountRupees);
+    if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0) {
       setErrorMsg('Please enter a valid amount');
       return;
     }
-    if (!description.trim()) {
-      setErrorMsg('Please enter a description');
+    const finalTitle = title.trim() || notes.trim();
+    const finalNotes =
+      title.trim() && notes.trim() && notes.trim() !== title.trim()
+        ? notes.trim()
+        : null;
+    if (!finalTitle) {
+      setErrorMsg('Please enter a title or description');
       return;
     }
     let targetPaidBy = paidBy;
     let targetParticipants = selectedParticipants;
 
     // Auto-resolve paidBy if empty
-    if (!targetPaidBy && members.length > 0) {
-      const myMember = findMyMember(members, user?.id, currentUserPhone) || members[0];
+    if (!targetPaidBy && !existingExpense && members.length > 0) {
+      const myMember = findMyMember(members, user?.id, currentUserPhone);
       targetPaidBy = myMember?.id || '';
     }
 
     // Auto-resolve selectedParticipants if empty
-    if (targetParticipants.length === 0 && members.length > 0) {
+    if (targetParticipants.length === 0 && !existingExpense && members.length > 0) {
       targetParticipants = members.map(m => m.id);
     }
 
@@ -672,21 +663,16 @@ export default function AddExpenseScreen() {
 
     const activeUserId = user?.id || 'local_user';
 
-    const amountPaise = Math.round(floatAmount * 100);
+
 
     // Validate custom split if selected
     let computedCustomSplits: Array<{ memberId: string; shareAmount: number }> | undefined = undefined;
     if (splitType === 'custom') {
       if (!isCustomBalanced) {
-        setErrorMsg(
-          `The custom split total (${currencyInfo.symbol}${totalAllocatedCustom.toFixed(2)}) must equal total expense (${currencyInfo.symbol}${floatAmount.toFixed(2)}). Difference: ${currencyInfo.symbol}${Math.abs(remainingCustom).toFixed(2)}`
-        );
+        setErrorMsg(`Enter non-negative shares with up to two decimals totaling ${formatCurrencyAmount(amountPaise, currentTrip?.currency)}.`);
         return;
       }
-      computedCustomSplits = targetParticipants.map(memberId => ({
-        memberId,
-        shareAmount: Math.round((parseFloat(customAmounts[memberId] || '0') || 0) * 100),
-      }));
+      computedCustomSplits = customShares;
     }
 
     Keyboard.dismiss();
@@ -708,7 +694,9 @@ export default function AddExpenseScreen() {
         tripId: finalTripId,
         expenseId,
         amountPaise,
-        description: description.trim(),
+        description: finalTitle,
+        notes: finalNotes,
+        paidTo: paidTo.trim() || null,
         category,
         paidByMemberId: targetPaidBy,
         paymentMode,
@@ -731,7 +719,9 @@ export default function AddExpenseScreen() {
         tripId: finalTripId,
         paidByMemberId: targetPaidBy,
         amountPaise,
-        description: description.trim(),
+        description: finalTitle,
+        notes: finalNotes,
+        paidTo: paidTo.trim() || null,
         category,
         paymentMode,
         splitType,
@@ -750,6 +740,20 @@ export default function AddExpenseScreen() {
 
     setSaving(false);
     if (success) {
+      if (useLocation && locationName) {
+        const parts = locationName.split(',').map(p => p.trim()).filter(Boolean);
+        saveRecentLocation(
+          selectedLocationMeta || {
+            label: locationName,
+            title: parts[0] || locationName,
+            subtitle: parts.slice(1).join(', '),
+            latitude: coords?.latitude ?? null,
+            longitude: coords?.longitude ?? null,
+            source: 'manual',
+          }
+        ).catch(() => {});
+      }
+
       // Automatically dispatch WhatsApp notification in background without leaving the app
       const trip = currentTrip || trips.find(t => t.id === finalTripId);
       const payerMem = members.find(m => m.id === targetPaidBy);
@@ -768,7 +772,7 @@ export default function AddExpenseScreen() {
       sendAutomatedWhatsAppExpenseAlert({
         tripId: finalTripId,
         tripName: tripTitle,
-        expenseDescription: description.trim(),
+        expenseDescription: finalTitle,
         amountPaise,
         currency: trip?.currency || 'INR',
         payerName,
@@ -780,8 +784,7 @@ export default function AddExpenseScreen() {
       setTimeout(() => {
         const trip = currentTrip || trips.find(t => t.id === finalTripId);
         const isSingleSplit =
-          trip?.trip_type === 'friend_split' ||
-          trip?.name?.toLowerCase().startsWith('split with ');
+          ledgerKind(trip) === 'friend_split';
 
         if (isSingleSplit) {
           const myMem = findMyMember(members, user?.id, currentUserPhone);
@@ -822,7 +825,7 @@ export default function AddExpenseScreen() {
     >
       <ScrollView
         style={[styles.container, { backgroundColor: colors.background }]}
-        contentContainerStyle={[styles.content, { paddingBottom: Math.max(insets.bottom, 24) + 120 }]}
+        contentContainerStyle={[styles.content, { maxWidth: 840, width: '100%', alignSelf: 'center', paddingBottom: Math.max(insets.bottom, 24) + 120 }]}
         automaticallyAdjustKeyboardInsets={true}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -927,7 +930,7 @@ export default function AddExpenseScreen() {
           ]}
         >
           <View style={styles.ocrBannerLeft}>
-            <Image
+            <PrivateImage
               source={{ uri: attachmentUri || undefined }}
               style={styles.ocrThumb}
               resizeMode="cover"
@@ -998,51 +1001,15 @@ export default function AddExpenseScreen() {
           onChangeText={val => {
             setAmountRupees(val);
             if (splitType === 'custom' && selectedParticipants.length > 0) {
-              const num = parseFloat(val) || 0;
-              const per = (num / selectedParticipants.length).toFixed(2);
-              const autoMap: Record<string, string> = {};
-              selectedParticipants.forEach(pId => {
-                autoMap[pId] = per;
-              });
-              setCustomAmounts(autoMap);
+              setCustomAmounts(equalInputs(inputPaise(String(val)) || 0, selectedParticipants));
             }
           }}
         />
       </View>
 
-      {/* Smart Rupee OCR Correction Chip */}
-      {effectiveAltAmount ? (
-        <TouchableOpacity
-          style={[
-            styles.rupeeOcrChip,
-            {
-              backgroundColor: isDark ? 'rgba(245, 158, 11, 0.15)' : '#FEF3C7',
-              borderColor: isDark ? 'rgba(245, 158, 11, 0.35)' : '#FDE68A',
-            },
-          ]}
-          onPress={handleToggleRupeeOcrAmount}
-          activeOpacity={0.75}
-        >
-          <Ionicons name="sparkles" size={14} color="#D97706" />
-          <View style={{ flex: 1 }}>
-            <Text style={[styles.rupeeOcrChipTitle, { color: isDark ? '#FCD34D' : '#92400E' }]}>
-              {rupeeOcrMisread
-                ? `✨ AI Auto-corrected to ₹${amountRupees}`
-                : `Did ₹ symbol scan as 7?`}
-            </Text>
-            <Text style={[styles.rupeeOcrChipSubtitle, { color: isDark ? '#FDE68A' : '#B45309' }]}>
-              {rupeeOcrMisread
-                ? `Rupee symbol (₹) detected from "${effectiveAltAmount}" • Tap to revert to ₹${effectiveAltAmount}`
-                : `Tap to switch to ₹${effectiveAltAmount}`}
-            </Text>
-          </View>
-          <Ionicons name="swap-horizontal" size={16} color="#D97706" />
-        </TouchableOpacity>
-      ) : null}
-
-      {/* Description */}
+      {/* Title */}
       <View style={styles.fieldGroup}>
-        <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Description</Text>
+        <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Title</Text>
         <TextInput
           style={[
             styles.textInput,
@@ -1054,8 +1021,34 @@ export default function AddExpenseScreen() {
           ]}
           placeholder="e.g. Dinner, Drinks, Fuel, Hotel"
           placeholderTextColor={colors.textMuted}
-          value={description}
-          onChangeText={setDescription}
+          value={title}
+          onChangeText={setTitle}
+        />
+      </View>
+
+      {/* Description (auto-filled with Paid to from OCR) */}
+      <View style={styles.fieldGroup}>
+        <View style={styles.labelWithHint}>
+          <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Description</Text>
+          <Text style={[styles.hintText, { color: colors.textMuted }]}>
+            {/^Paid\s*to\s+/i.test(notes.trim()) ? 'Auto-filled from OCR' : 'Optional'}
+          </Text>
+        </View>
+        <TextInput
+          style={[
+            styles.textInput,
+            {
+              backgroundColor: colors.inputBackground,
+              borderColor: colors.border,
+              color: colors.text,
+              minHeight: 46,
+            },
+          ]}
+          placeholder="e.g. Paid to merchant, notes..."
+          placeholderTextColor={colors.textMuted}
+          value={notes}
+          onChangeText={setNotes}
+          multiline
         />
       </View>
 
@@ -1128,7 +1121,7 @@ export default function AddExpenseScreen() {
       <View style={styles.fieldGroup}>
         <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Who Paid?</Text>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll}>
-          {members.map(m => {
+          {orderedMembers.map(m => {
             const isSelected = paidBy === m.id || Boolean(m.profile_id && paidBy === m.profile_id);
             return (
               <TouchableOpacity
@@ -1157,118 +1150,38 @@ export default function AddExpenseScreen() {
         </ScrollView>
       </View>
 
-      {/* Location Option Card (Default Off - asks permission when turned on) */}
-      <View style={styles.fieldGroup}>
-        <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Location</Text>
-        <View
-          style={[
-            styles.locationCard,
-            {
-              backgroundColor: colors.card,
-              borderColor: useLocation ? colors.primary : colors.border,
-            },
-          ]}
-        >
-          <View style={styles.locationTopRow}>
-            <View style={[styles.locationIconBox, { backgroundColor: colors.primaryLight }]}>
-              <Ionicons name="location" size={20} color={colors.primary} />
-            </View>
-            <View style={{ flex: 1, marginRight: 10 }}>
-              <Text style={[styles.locationTitle, { color: colors.text }]}>Use this location</Text>
-              <Text style={[styles.locationSubtitle, { color: colors.textSecondary }]}>
-                {fetchingLocation
-                  ? 'Detecting current location...'
-                  : useLocation && locationName
-                  ? locationName
-                  : 'Tag this expense with your current location'}
-              </Text>
-            </View>
-            {fetchingLocation ? (
-              <ActivityIndicator size="small" color={colors.primary} />
-            ) : (
-              <Switch
-                value={useLocation}
-                onValueChange={async (val: boolean) => {
-                  if (!val) {
-                    setUseLocation(false);
-                    setLocationName(null);
-                    setCoords(null);
-                    return;
-                  }
-
-                  setFetchingLocation(true);
-                  try {
-                    const { status } = await Location.requestForegroundPermissionsAsync();
-                    if (status !== 'granted') {
-                      Alert.alert(
-                        'Location Permission Required',
-                        'Please allow location access to tag where this expense occurred.'
-                      );
-                      setUseLocation(false);
-                      setFetchingLocation(false);
-                      return;
-                    }
-
-                    setUseLocation(true);
-                    const loc = await Location.getCurrentPositionAsync({
-                      accuracy: Location.Accuracy.Balanced,
-                    });
-
-                    const lat = loc.coords.latitude;
-                    const lng = loc.coords.longitude;
-                    setCoords({ latitude: lat, longitude: lng });
-
-                    try {
-                      const reverse = await Location.reverseGeocodeAsync({
-                        latitude: lat,
-                        longitude: lng,
-                      });
-                      if (reverse && reverse.length > 0) {
-                        const item = reverse[0];
-                        const parts = [
-                          item.name || item.street,
-                          item.district || item.subregion || item.city,
-                          item.region || item.country,
-                        ].filter(Boolean);
-                        setLocationName(
-                          parts.length > 0
-                            ? parts.join(', ')
-                            : `${lat.toFixed(4)}, ${lng.toFixed(4)}`
-                        );
-                      } else {
-                        setLocationName(`${lat.toFixed(4)}, ${lng.toFixed(4)}`);
-                      }
-                    } catch {
-                      setLocationName(`${lat.toFixed(4)}, ${lng.toFixed(4)}`);
-                    }
-                  } catch (err: any) {
-                    Alert.alert('Location Error', err?.message || 'Could not fetch current location.');
-                    setUseLocation(false);
-                  } finally {
-                    setFetchingLocation(false);
-                  }
-                }}
-                trackColor={{ false: isDark ? '#334155' : '#CBD5E1', true: colors.primary }}
-                thumbColor={Platform.OS === 'android' ? '#FFFFFF' : undefined}
-              />
-            )}
-          </View>
-
-          {useLocation && locationName && (
-            <View
-              style={[
-                styles.locationChip,
-                { backgroundColor: colors.inputBackground, borderColor: colors.borderLight },
-              ]}
-            >
-              <Ionicons name="navigate-circle" size={15} color={colors.primary} />
-              <Text style={[styles.locationChipText, { color: colors.text }]} numberOfLines={1}>
-                {locationName}
-              </Text>
-            </View>
-          )}
-        </View>
-      </View>
+      {/* Location Option Card (Always ON by default with Smart Location Picker) */}
+      <ExpenseLocationPicker
+        enabled={useLocation}
+        onToggleEnabled={val => {
+          setUseLocation(val);
+          if (!val) {
+            setLocationName(null);
+            setCoords(null);
+            setSelectedLocationMeta(null);
+          }
+        }}
+        locationName={locationName}
+        coords={coords}
+        onSelectLocation={selection => {
+          if (!selection) {
+            setLocationName(null);
+            setCoords(null);
+            setSelectedLocationMeta(null);
+            return;
+          }
+          setUseLocation(true);
+          setLocationName(selection.label);
+          setCoords(
+            selection.latitude != null && selection.longitude != null
+              ? { latitude: selection.latitude, longitude: selection.longitude }
+              : null
+          );
+          setSelectedLocationMeta(selection);
+        }}
+        autoDetectOnMount={!expenseId}
+        tripExpenses={expenses.filter(e => e.trip_id === (targetTripId || id))}
+      />
 
       {/* Attach Ticket, Receipt or Document */}
       <View style={styles.fieldGroup}>
@@ -1287,7 +1200,7 @@ export default function AddExpenseScreen() {
             ]}
           >
             {attachmentType === 'image' || !attachmentType || !attachmentType.match(/pdf|doc/i) ? (
-              <Image source={{ uri: attachmentUri }} style={styles.attachmentThumbImage} resizeMode="cover" />
+              <PrivateImage source={{ uri: attachmentUri }} style={styles.attachmentThumbImage} resizeMode="cover" />
             ) : (
               <View style={[styles.attachmentDocIcon, { backgroundColor: colors.dangerBg }]}>
                 <Ionicons
@@ -1398,10 +1311,9 @@ export default function AddExpenseScreen() {
             onPress={() => {
               setSplitType('custom');
               if (parsedTotal > 0 && selectedParticipants.length > 0) {
-                const perPerson = (parsedTotal / selectedParticipants.length).toFixed(2);
                 const newAmounts: Record<string, string> = {};
                 selectedParticipants.forEach(pId => {
-                  newAmounts[pId] = customAmounts[pId] || perPerson;
+                  newAmounts[pId] = customAmounts[pId] || equalAmounts[pId];
                 });
                 setCustomAmounts(newAmounts);
               }
@@ -1475,10 +1387,12 @@ export default function AddExpenseScreen() {
                 ]}
               >
                 {isCustomBalanced
-                  ? `✓ All ${currencyInfo.symbol}${parsedTotal.toFixed(2)} allocated accurately`
+                  ? `✓ All ${formatCurrencyAmount(parsedTotal, currentTrip?.currency)} allocated accurately`
+                  : !Number.isSafeInteger(remainingCustom) || remainingCustom === 0
+                  ? 'Enter non-negative amounts with up to two decimals'
                   : remainingCustom > 0
-                  ? `${currencyInfo.symbol}${remainingCustom.toFixed(2)} remaining to allocate`
-                  : `${currencyInfo.symbol}${Math.abs(remainingCustom).toFixed(2)} over total expense`}
+                  ? `${formatCurrencyAmount(remainingCustom, currentTrip?.currency)} remaining to allocate`
+                  : `${formatCurrencyAmount(Math.abs(remainingCustom), currentTrip?.currency)} over total expense`}
               </Text>
             </View>
 
@@ -1502,12 +1416,9 @@ export default function AddExpenseScreen() {
             },
           ]}
         >
-          {members.map(m => {
+          {orderedMembers.map(m => {
             const isSelected = selectedParticipants.includes(m.id);
-            const equalShare =
-              isSelected && selectedParticipants.length > 0 && parsedTotal > 0
-                ? (parsedTotal / selectedParticipants.length).toFixed(2)
-                : '0.00';
+            const equalShare = inputPaise(equalAmounts[m.id] ?? '');
 
             return (
               <View
@@ -1552,7 +1463,7 @@ export default function AddExpenseScreen() {
                   <View style={styles.shareContainer}>
                     {splitType === 'equal' ? (
                       <Text style={[styles.equalShareText, { color: colors.textSecondary }]}>
-                        {currencyInfo.symbol}{equalShare}
+                        {formatCurrencyAmount(equalShare, currentTrip?.currency)}
                       </Text>
                     ) : (
                       <View
@@ -1672,26 +1583,6 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: theme.colors.text,
     minWidth: 120,
-  },
-  rupeeOcrChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: theme.borderRadius.md,
-    borderWidth: 1,
-    marginTop: -6,
-    marginBottom: theme.spacing.md,
-  },
-  rupeeOcrChipTitle: {
-    fontSize: scaleFont(12),
-    fontWeight: '700',
-  },
-  rupeeOcrChipSubtitle: {
-    fontSize: scaleFont(11),
-    fontWeight: '500',
-    marginTop: 2,
   },
   fieldGroup: {
     marginBottom: theme.spacing.md,

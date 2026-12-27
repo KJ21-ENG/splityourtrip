@@ -1,3 +1,5 @@
+import PrivateImage from '../src/components/PrivateImage';
+import { inputPaise } from '../src/services/split';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View,
@@ -61,6 +63,7 @@ export default function SharedPaymentScreen() {
     loadTripDetails,
     addExpense,
     findOrCreateFriendSplitTrip,
+    getOrCreatePersonalTrip,
   } = useTripStore();
   const { contacts, initContacts, isLoading: contactsLoading } = useContactsStore();
   const { user, profile } = useAuthStore();
@@ -77,14 +80,13 @@ export default function SharedPaymentScreen() {
     targetPhone?: string;
     targetProfileId?: string;
     amount?: string;
+    title?: string;
     description?: string;
     category?: string;
     receiverName?: string;
     detectedApp?: string;
     upiTxnId?: string;
-    alternativeAmount?: string;
-    rupeeOcrMisread?: string;
-    rupeeOcrReason?: string;
+    ocrAttempted?: string;
   }>();
   const [imageUri, setImageUri] = useState<string | null>(params.imageUri || null);
   const [sharedText, setSharedText] = useState<string | null>(params.sharedText || null);
@@ -98,17 +100,11 @@ export default function SharedPaymentScreen() {
     'super.money' | 'gpay' | 'phonepe' | 'paytm' | 'cred' | 'bhim' | 'navi' | 'amazon_pay' | 'whatsapp' | 'unknown'
   >('unknown');
   const [amountRupees, setAmountRupees] = useState(params.amount || '');
-  const [alternativeAmount, setAlternativeAmount] = useState<string | null>(
-    (params.alternativeAmount as string) || null
-  );
-  const [rupeeOcrMisread, setRupeeOcrMisread] = useState<boolean>(
-    params.rupeeOcrMisread === 'true'
-  );
-  const [rupeeOcrReason, setRupeeOcrReason] = useState<string>(
-    (params.rupeeOcrReason as string) || ''
-  );
+  const [expenseTitle, setExpenseTitle] = useState(params.title || '');
   const [receiverName, setReceiverName] = useState(params.receiverName || '');
-  const [description, setDescription] = useState(params.description || '');
+  const [description, setDescription] = useState(
+    params.description || (params.receiverName ? `Paid to ${params.receiverName}` : '')
+  );
   const [upiTxnId, setUpiTxnId] = useState(params.upiTxnId || '');
   const [suggestedCategory, setSuggestedCategory] = useState<string>(params.category || 'General');
 
@@ -268,13 +264,16 @@ export default function SharedPaymentScreen() {
         setSharedText(currentText);
       }
 
-      // If amount was already scanned & extracted (e.g. from BillScannerModal), don't re-run OCR!
-      if (params.amount) {
-        setAmountRupees(params.amount);
-        if (params.alternativeAmount) setAlternativeAmount(params.alternativeAmount as string);
-        if (params.rupeeOcrMisread !== undefined) setRupeeOcrMisread(params.rupeeOcrMisread === 'true');
-        if (params.rupeeOcrReason) setRupeeOcrReason(params.rupeeOcrReason as string);
-        if (params.description) setDescription(params.description);
+      // If already scanned in BillScannerModal (with or without a detected amount), don't re-run OCR!
+      if (params.amount || params.ocrAttempted === '1') {
+        if (params.amount) setAmountRupees(params.amount);
+        else setShowEditFields(true);
+        if (params.title) setExpenseTitle(params.title);
+        if (params.description) {
+          setDescription(params.description);
+        } else if (params.receiverName) {
+          setDescription(`Paid to ${params.receiverName}`);
+        }
         if (params.category) setSuggestedCategory(params.category);
         if (params.receiverName) setReceiverName(params.receiverName);
         if (params.upiTxnId) setUpiTxnId(params.upiTxnId);
@@ -289,34 +288,28 @@ export default function SharedPaymentScreen() {
       }
     }
     checkIncoming();
-  }, [params.imageUri, params.sharedText, params.amount, params.alternativeAmount, params.rupeeOcrMisread]);
+  }, [params.imageUri, params.sharedText, params.amount, params.detectedApp]);
 
   const applyParsedPayment = (parsed: any) => {
-    setDetectedApp(parsed.app);
+    setDetectedApp(parsed.app || 'unknown');
+    setReceiverName(parsed.receiverName || '');
+    setUpiTxnId(parsed.upiTxnId || '');
+    setShowEditFields(!parsed.amountPaise);
+    if (!parsed.amountPaise) setAmountRupees('');
     if (parsed.amountPaise) {
       const rupees = parsed.amountPaise / 100;
       setAmountRupees(rupees % 1 === 0 ? rupees.toString() : rupees.toFixed(2));
     }
-    if (parsed.alternativeAmountPaise) {
-      const altRupees = parsed.alternativeAmountPaise / 100;
-      setAlternativeAmount(altRupees % 1 === 0 ? altRupees.toString() : altRupees.toFixed(2));
-    }
-    if (parsed.rupeeOcrMisreadDetected !== undefined) {
-      setRupeeOcrMisread(Boolean(parsed.rupeeOcrMisreadDetected));
-    }
-    if (parsed.rupeeOcrReason) {
-      setRupeeOcrReason(parsed.rupeeOcrReason);
-    }
     if (parsed.receiverName) {
-      setReceiverName(parsed.receiverName);
-      setDescription(`Payment to ${parsed.receiverName}`);
+      setDescription(`Paid to ${parsed.receiverName}`);
+    } else if (parsed.billNumber) {
+      setDescription(`Bill #${parsed.billNumber}`);
     } else if (parsed.app === 'super.money') {
       setDescription('Payment via super.money');
+    } else if (parsed.app && parsed.app !== 'unknown') {
+      setDescription(`Payment via ${parsed.app.toUpperCase()}`);
     } else {
       setDescription('UPI Payment');
-    }
-    if (parsed.upiTxnId) {
-      setUpiTxnId(parsed.upiTxnId);
     }
     if (parsed.suggestedCategory) {
       setSuggestedCategory(parsed.suggestedCategory);
@@ -328,7 +321,12 @@ export default function SharedPaymentScreen() {
     try {
       setIsScanning(true);
       setScanError(null);
-      const result = await extractPaymentFromScreenshot(uri, extraText || sharedText);
+      setAmountRupees('');
+      setDetectedApp('unknown');
+      setReceiverName('');
+      setUpiTxnId('');
+      setSharedText(extraText || null);
+      const result = await extractPaymentFromScreenshot(uri, extraText);
       applyParsedPayment(result.parsed);
     } catch (e: any) {
       console.log('Error scanning receipt:', e);
@@ -407,12 +405,16 @@ export default function SharedPaymentScreen() {
     paymentDesc: string;
     prefillReceiver: string;
   }) => {
+    const cleanTitle = expenseTitle.trim();
+    const cleanNotes = opts.paymentDesc.trim();
     router.push({
       pathname: '/trip/[id]/add',
       params: {
         id: opts.tripId,
         prefillAmount: amountRupees,
-        prefillDescription: opts.paymentDesc,
+        prefillTitle: cleanTitle,
+        prefillNotes: cleanNotes,
+        prefillDescription: cleanTitle || cleanNotes,
         prefillReceiver: opts.prefillReceiver,
         prefillCategory: suggestedCategory,
         upiTxnId: upiTxnId,
@@ -493,11 +495,19 @@ export default function SharedPaymentScreen() {
       return;
     }
 
+    const resolvedTitle = expenseTitle.trim() || opts.paymentDesc.trim() || 'Shared Payment';
+    const resolvedNotes =
+      expenseTitle.trim() && opts.paymentDesc.trim() && opts.paymentDesc.trim() !== expenseTitle.trim()
+        ? opts.paymentDesc.trim()
+        : null;
+
     const saved = await addExpense({
       tripId: opts.tripId,
       paidByMemberId: myMember.id,
       amountPaise,
-      description: opts.paymentDesc.trim() || 'Shared Payment',
+      description: resolvedTitle,
+      notes: resolvedNotes,
+      paidTo: receiverName.trim() || null,
       category: suggestedCategory || 'General',
       paymentMode: 'upi',
       splitType: 'equal',
@@ -544,12 +554,12 @@ export default function SharedPaymentScreen() {
       if (targetTrip) {
         const paymentDesc =
           description.trim() ||
-          (receiverName ? `Payment to ${receiverName}` : `Payment with ${friend.name}`);
+          (receiverName ? `Paid to ${receiverName}` : `Payment with ${friend.name}`);
         if (shareMode === 'instant_split') {
           await saveDirectEqualSplit({
             tripId: targetTrip.id,
             paymentDesc,
-            prefillReceiver: friend.name.trim(),
+            prefillReceiver: receiverName.trim() || friend.name.trim(),
             isFriendSplit: true,
             friend,
           });
@@ -557,13 +567,40 @@ export default function SharedPaymentScreen() {
           openManualExpenseForm({
             tripId: targetTrip.id,
             paymentDesc,
-            prefillReceiver: friend.name.trim(),
+            prefillReceiver: receiverName.trim() || friend.name.trim(),
           });
         }
       }
     } catch (e) {
       console.log('Error routing to friend trip:', e);
       Alert.alert('Error', 'Could not process expense for this friend.');
+    } finally {
+      setIsNavigating(false);
+      setSelectedDestinationId(null);
+    }
+  };
+
+  // Handle selecting Personal Expense (You)
+  const handleSelectPersonal = async () => {
+    if (isNavigating) return;
+    setIsNavigating(true);
+    setSelectedDestinationId('__personal__');
+
+    try {
+      const personalTrip = await getOrCreatePersonalTrip();
+      if (personalTrip) {
+        const paymentDesc =
+          description.trim() ||
+          (receiverName ? `Paid to ${receiverName}` : 'Personal Expense');
+        openManualExpenseForm({
+          tripId: personalTrip.id,
+          paymentDesc,
+          prefillReceiver: receiverName || 'You',
+        });
+      }
+    } catch (e) {
+      console.log('Error routing to personal trip:', e);
+      Alert.alert('Error', 'Could not open personal expense.');
     } finally {
       setIsNavigating(false);
       setSelectedDestinationId(null);
@@ -579,7 +616,7 @@ export default function SharedPaymentScreen() {
     try {
       const paymentDesc =
         description.trim() ||
-        (receiverName ? `Payment to ${receiverName}` : 'UPI Payment');
+        (receiverName ? `Paid to ${receiverName}` : 'UPI Payment');
       if (shareMode === 'instant_split') {
         await saveDirectEqualSplit({
           tripId,
@@ -615,7 +652,7 @@ export default function SharedPaymentScreen() {
           const tripId = target.tripId || target.targetId;
           const paymentDesc =
             description.trim() ||
-            (receiverName ? `Payment to ${receiverName}` : 'UPI Payment');
+            (receiverName ? `Paid to ${receiverName}` : 'UPI Payment');
           await saveDirectEqualSplit({
             tripId,
             paymentDesc,
@@ -640,11 +677,11 @@ export default function SharedPaymentScreen() {
           if (resolvedTrip) {
             const paymentDesc =
               description.trim() ||
-              (receiverName ? `Payment to ${receiverName}` : `Payment with ${matchedContact.name}`);
+              (receiverName ? `Paid to ${receiverName}` : `Payment with ${matchedContact.name}`);
             await saveDirectEqualSplit({
               tripId: resolvedTrip.id,
               paymentDesc,
-              prefillReceiver: matchedContact.name.trim(),
+              prefillReceiver: receiverName.trim() || matchedContact.name.trim(),
               isFriendSplit: true,
               friend: matchedContact,
             });
@@ -832,23 +869,7 @@ export default function SharedPaymentScreen() {
   };
 
   const badge = getAppBadgeColor(detectedApp);
-
-  const effectiveAltAmount =
-    alternativeAmount ||
-    (amountRupees.startsWith('7') &&
-    parseFloat(amountRupees) >= 710 &&
-    parseFloat(amountRupees.slice(1)) >= 10
-      ? amountRupees.slice(1)
-      : null);
-
-  const handleToggleRupeeOcrAmount = () => {
-    if (!effectiveAltAmount) return;
-    const current = amountRupees;
-    const next = effectiveAltAmount;
-    setAmountRupees(next);
-    setAlternativeAmount(current);
-    setRupeeOcrMisread(prev => !prev);
-  };
+  const hasAmount = inputPaise(amountRupees) > 0;
 
   return (
     <KeyboardAvoidingView
@@ -921,7 +942,7 @@ export default function SharedPaymentScreen() {
               {/* Top Row: Thumbnail + App Badge + Amount */}
               <View style={styles.receiptTopRow}>
                 {imageUri ? (
-                  <Image source={{ uri: imageUri }} style={styles.thumbnail} />
+                  <PrivateImage source={{ uri: imageUri }} style={styles.thumbnail} />
                 ) : (
                   <View style={[styles.thumbnailPlaceholder, { backgroundColor: colors.inputBackground }]}>
                     <Ionicons name="receipt-outline" size={32} color={colors.textSecondary} />
@@ -957,47 +978,29 @@ export default function SharedPaymentScreen() {
                     adjustsFontSizeToFit
                     minimumFontScale={0.72}
                   >
-                    {amountRupees && !isNaN(parseFloat(amountRupees))
-                      ? formatCurrencyAmount(Math.round(parseFloat(amountRupees) * 100), 'INR')
+                    {hasAmount
+                      ? formatCurrencyAmount(inputPaise(amountRupees), 'INR')
                       : '₹ --'}
                   </Text>
 
-                  {effectiveAltAmount ? (
-                    <TouchableOpacity
-                      style={[
-                        styles.rupeeOcrChip,
-                        {
-                          backgroundColor: isDark ? 'rgba(245, 158, 11, 0.15)' : '#FEF3C7',
-                          borderColor: isDark ? 'rgba(245, 158, 11, 0.35)' : '#FDE68A',
-                        },
-                      ]}
-                      onPress={handleToggleRupeeOcrAmount}
-                      activeOpacity={0.75}
-                    >
-                      <Ionicons name="sparkles" size={14} color="#D97706" />
-                      <View style={{ flex: 1 }}>
-                        <Text style={[styles.rupeeOcrChipTitle, { color: isDark ? '#FCD34D' : '#92400E' }]}>
-                          {rupeeOcrMisread
-                            ? `✨ AI Auto-corrected to ₹${amountRupees}`
-                            : `Did the ₹ symbol scan as 7?`}
-                        </Text>
-                        <Text style={[styles.rupeeOcrChipSubtitle, { color: isDark ? '#FDE68A' : '#B45309' }]}>
-                          {rupeeOcrMisread
-                            ? `Rupee symbol (₹) detected from "${effectiveAltAmount}" • Tap to revert to ₹${effectiveAltAmount}`
-                            : `Tap to switch to ₹${effectiveAltAmount}`}
-                        </Text>
-                      </View>
-                      <Ionicons name="swap-horizontal" size={16} color="#D97706" />
-                    </TouchableOpacity>
+
+                  {expenseTitle.trim() ? (
+                    <Text style={[styles.detectedReceiver, { color: colors.text, fontWeight: '700' }]} numberOfLines={1}>
+                      {expenseTitle.trim()}
+                    </Text>
                   ) : null}
 
-                  {receiverName ? (
+                  {receiverName && hasAmount ? (
                     <Text style={[styles.detectedReceiver, { color: colors.textSecondary }]} numberOfLines={1}>
                       Paid to <Text style={{ fontWeight: '700', color: colors.text }}>{receiverName}</Text>
                     </Text>
+                  ) : description ? (
+                    <Text style={[styles.detectedReceiver, { color: colors.textSecondary }]} numberOfLines={1}>
+                      {description}
+                    </Text>
                   ) : (
                     <Text style={[styles.detectedReceiver, { color: colors.textSecondary }]}>
-                      UPI Payment
+                      {detectedApp === 'unknown' ? 'Bill / Receipt' : 'UPI Payment'}
                     </Text>
                   )}
 
@@ -1035,9 +1038,9 @@ export default function SharedPaymentScreen() {
               <View style={[styles.cardDivider, { backgroundColor: colors.border }]} />
               <View style={styles.cardActionRow}>
                 <View style={styles.detectedTag}>
-                  <Ionicons name="checkmark-circle" size={16} color={colors.success} />
-                  <Text style={[styles.detectedTagText, { color: colors.success }]}>
-                    Auto-detected & Ready to Link
+                  <Ionicons name={hasAmount ? 'checkmark-circle' : 'alert-circle'} size={16} color={hasAmount ? colors.success : colors.danger} />
+                  <Text style={[styles.detectedTagText, { color: hasAmount ? colors.success : colors.danger }]}>
+                    {hasAmount ? 'Review amount before linking' : 'Enter a valid amount'}
                   </Text>
                 </View>
 
@@ -1070,36 +1073,30 @@ export default function SharedPaymentScreen() {
                     keyboardType="numeric"
                   />
 
-                  {effectiveAltAmount ? (
-                    <TouchableOpacity
-                      style={[
-                        styles.rupeeOcrChip,
-                        {
-                          backgroundColor: isDark ? 'rgba(245, 158, 11, 0.15)' : '#FEF3C7',
-                          borderColor: isDark ? 'rgba(245, 158, 11, 0.35)' : '#FDE68A',
-                          marginTop: 6,
-                          marginBottom: 8,
-                        },
-                      ]}
-                      onPress={handleToggleRupeeOcrAmount}
-                      activeOpacity={0.75}
-                    >
-                      <Ionicons name="sparkles" size={14} color="#D97706" />
-                      <View style={{ flex: 1 }}>
-                        <Text style={[styles.rupeeOcrChipTitle, { color: isDark ? '#FCD34D' : '#92400E' }]}>
-                          {rupeeOcrMisread
-                            ? `✨ AI Auto-corrected to ₹${amountRupees}`
-                            : `Did the ₹ symbol scan as 7?`}
-                        </Text>
-                        <Text style={[styles.rupeeOcrChipSubtitle, { color: isDark ? '#FDE68A' : '#B45309' }]}>
-                          {rupeeOcrMisread
-                            ? `Rupee symbol (₹) detected from "${effectiveAltAmount}" • Tap to revert to ₹${effectiveAltAmount}`
-                            : `Tap to switch to ₹${effectiveAltAmount}`}
-                        </Text>
-                      </View>
-                      <Ionicons name="swap-horizontal" size={16} color="#D97706" />
-                    </TouchableOpacity>
-                  ) : null}
+
+                  <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>Title</Text>
+                  <TextInput
+                    style={[
+                      styles.input,
+                      { backgroundColor: colors.inputBackground, borderColor: colors.border, color: colors.text },
+                    ]}
+                    value={expenseTitle}
+                    onChangeText={setExpenseTitle}
+                    placeholder="e.g. Dinner, Cab, Groceries"
+                    placeholderTextColor={colors.textMuted}
+                  />
+
+                  <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>Description</Text>
+                  <TextInput
+                    style={[
+                      styles.input,
+                      { backgroundColor: colors.inputBackground, borderColor: colors.border, color: colors.text },
+                    ]}
+                    value={description}
+                    onChangeText={setDescription}
+                    placeholder="e.g. Paid to merchant"
+                    placeholderTextColor={colors.textMuted}
+                  />
 
                   <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>Paid To / Receiver</Text>
                   <TextInput
@@ -1110,7 +1107,9 @@ export default function SharedPaymentScreen() {
                     value={receiverName}
                     onChangeText={text => {
                       setReceiverName(text);
-                      setDescription(`Payment to ${text}`);
+                      if (!description.trim() || /^Paid\s*to\s+/i.test(description.trim())) {
+                        setDescription(text.trim() ? `Paid to ${text.trim()}` : '');
+                      }
                     }}
                   />
 
@@ -1382,6 +1381,49 @@ export default function SharedPaymentScreen() {
           </TouchableOpacity>
         </View>
 
+        {/* PINNED TOP OPTION: PERSONAL EXPENSE (YOU) */}
+        <View style={[styles.listSection, { marginBottom: 16 }]}>
+          <TouchableOpacity
+            style={[
+              styles.cardGroup,
+              styles.itemRow,
+              {
+                backgroundColor: colors.card,
+                borderColor: colors.primary,
+                borderWidth: 1.2,
+              },
+              selectedDestinationId === '__personal__' && { backgroundColor: colors.primaryLight },
+            ]}
+            onPress={handleSelectPersonal}
+            disabled={isNavigating}
+            activeOpacity={0.75}
+          >
+            <View style={[styles.tripIconCircle, { backgroundColor: colors.primaryLight }]}>
+              <Ionicons name="person" size={20} color={colors.primary} />
+            </View>
+            <View style={styles.itemDetails}>
+              <View style={styles.itemNameRow}>
+                <Text style={[styles.itemName, { color: colors.text }]} numberOfLines={1}>
+                  Personal Expense (You)
+                </Text>
+                <View style={[styles.tripBadge, { backgroundColor: colors.primaryLight }]}>
+                  <Text style={[styles.tripBadgeText, { color: colors.primary }]}>PRIVATE</Text>
+                </View>
+              </View>
+              <Text style={[styles.itemSub, { color: colors.textSecondary }]} numberOfLines={1}>
+                Log privately for yourself (not split with others)
+              </Text>
+            </View>
+            {selectedDestinationId === '__personal__' ? (
+              <ActivityIndicator size="small" color={colors.primary} />
+            ) : (
+              <View style={[styles.sendCircle, { backgroundColor: colors.primaryLight }]}>
+                <Ionicons name="arrow-forward" size={16} color={colors.primary} />
+              </View>
+            )}
+          </TouchableOpacity>
+        </View>
+
         {/* QUICK PICKS: RECENT SPLITS (2 LATEST TRIPS + 2 LAST EXPENSE FRIENDS) */}
         {!searchQuery.trim() &&
           ((activeTab !== 'trips' && recentSharedFriends.length > 0) ||
@@ -1491,22 +1533,16 @@ export default function SharedPaymentScreen() {
           if (result.imageUri) {
             setImageUri(result.imageUri);
           }
-          if (result.amount) {
-            setAmountRupees(result.amount);
-          }
-          if (result.alternativeAmount) {
-            setAlternativeAmount(result.alternativeAmount);
-            setRupeeOcrMisread(Boolean(result.rupeeOcrMisread));
-            setRupeeOcrReason(result.rupeeOcrReason || '');
-          }
+          setAmountRupees(result.amount || '');
+          setReceiverName(result.receiverName || '');
+          setUpiTxnId(result.upiTxnId || '');
+          setSharedText(null);
+          setShowEditFields(!result.amount);
           if (result.description) {
             setDescription(result.description);
           }
           if (result.category) {
             setSuggestedCategory(result.category);
-          }
-          if (result.upiTxnId) {
-            setUpiTxnId(result.upiTxnId);
           }
           if (result.detectedApp) {
             setDetectedApp(result.detectedApp as any);
@@ -1889,25 +1925,5 @@ const styles = StyleSheet.create({
   },
   emptyText: {
     fontSize: 13,
-  },
-  rupeeOcrChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 12,
-    borderWidth: 1,
-    marginTop: 8,
-    marginBottom: 4,
-  },
-  rupeeOcrChipTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  rupeeOcrChipSubtitle: {
-    fontSize: 11,
-    fontWeight: '500',
-    marginTop: 1,
   },
 });

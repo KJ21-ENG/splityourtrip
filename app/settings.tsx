@@ -1,3 +1,4 @@
+import PrivateImage from '../src/components/PrivateImage';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
@@ -37,6 +38,7 @@ import {
 import { useContactsStore } from '../src/features/contacts/useContactsStore';
 import { useResponsive } from '../src/theme/responsive';
 import { useUpdateStore } from '../src/features/updates/useUpdateStore';
+import { useAppTourStore } from '../src/features/onboarding/useAppTourStore';
 import { CURRENT_APP_VERSION, CURRENT_BUILD_NUMBER } from '../src/services/appUpdateService';
 
 export default function SettingsScreen() {
@@ -60,6 +62,7 @@ export default function SettingsScreen() {
   const {
     isChecking: isCheckingUpdates,
     isUpdateAvailable,
+    isUpdateDownloaded,
     updateInfo,
     checkUpdates,
     promptUpdate,
@@ -67,7 +70,7 @@ export default function SettingsScreen() {
 
   const handleManualCheckUpdates = async () => {
     const res = await checkUpdates(true, false);
-    if (res?.isUpdateAvailable) {
+    if (res?.isUpdateAvailable || res?.isUpdateDownloaded) {
       promptUpdate(false);
     } else {
       Alert.alert(
@@ -225,7 +228,7 @@ export default function SettingsScreen() {
         <View style={styles.userRow}>
           <View style={[styles.avatar, { backgroundColor: colors.primaryLight, overflow: 'hidden' }]}>
             {profile?.avatar_url ? (
-              <Image
+              <PrivateImage
                 source={{ uri: profile.avatar_url }}
                 style={{ width: '100%', height: '100%' }}
                 resizeMode="cover"
@@ -506,6 +509,35 @@ export default function SettingsScreen() {
       >
         <TouchableOpacity
           style={[styles.settingRow, { borderBottomColor: colors.borderLight }]}
+          onPress={() => {
+            router.navigate('/(tabs)');
+            setTimeout(() => {
+              useAppTourStore.getState().openTour(0);
+            }, 180);
+          }}
+          activeOpacity={0.7}
+        >
+          <View style={styles.settingLabelRow}>
+            <View
+              style={[
+                styles.iconBox,
+                { backgroundColor: colors.warningBg },
+              ]}
+            >
+              <Ionicons name="compass-outline" size={18} color={colors.warning} />
+            </View>
+            <View>
+              <Text style={[styles.settingTitle, { color: colors.text }]}>App Feature Guide</Text>
+              <Text style={[styles.settingSub, { color: colors.textSecondary }]}>
+                Replay the step-by-step tour of all features
+              </Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.settingRow, { borderBottomColor: colors.borderLight }]}
           onPress={() => router.push('/about')}
           activeOpacity={0.7}
         >
@@ -593,8 +625,12 @@ export default function SettingsScreen() {
             <View>
               <Text style={[styles.settingTitle, { color: colors.text }]}>App Version & Updates</Text>
               <Text style={[styles.settingSub, { color: colors.textSecondary }]}>
-                {isUpdateAvailable
-                  ? `New v${updateInfo?.latestVersion || ''} available on Store!`
+                {isUpdateDownloaded
+                  ? 'Update downloaded — tap to restart & install'
+                  : isUpdateAvailable
+                  ? updateInfo?.source === 'google_play' && updateInfo.latestBuildNumber
+                    ? `Google Play update available (build ${updateInfo.latestBuildNumber})`
+                    : `New v${updateInfo?.latestVersion || ''} available on Store!`
                   : 'Tap to check for store updates'}
               </Text>
             </View>
@@ -602,7 +638,7 @@ export default function SettingsScreen() {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             {isCheckingUpdates ? (
               <ActivityIndicator size="small" color={colors.primary} />
-            ) : isUpdateAvailable ? (
+            ) : isUpdateAvailable || isUpdateDownloaded ? (
               <View
                 style={{
                   flexDirection: 'row',
@@ -615,7 +651,9 @@ export default function SettingsScreen() {
                 }}
               >
                 <Ionicons name="rocket-outline" size={13} color={colors.success} />
-                <Text style={{ color: colors.success, fontSize: 12, fontWeight: '700' }}>Update</Text>
+                <Text style={{ color: colors.success, fontSize: 12, fontWeight: '700' }}>
+                  {isUpdateDownloaded ? 'Restart' : 'Update'}
+                </Text>
               </View>
             ) : (
               <Text style={[styles.versionTag, { color: colors.textMuted }]}>

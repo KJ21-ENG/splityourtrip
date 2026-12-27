@@ -1,3 +1,4 @@
+import { tripLinkPath } from '../src/services/tripLinks';
 import { useFonts } from 'expo-font';
 import { Stack, useRouter } from 'expo-router';
 import { DarkTheme, DefaultTheme, ThemeProvider } from '@react-navigation/native';
@@ -11,7 +12,7 @@ import { useContactsStore } from '../src/features/contacts/useContactsStore';
 import CircularThemeTransition from '../src/components/CircularThemeTransition';
 import { useUpdateStore } from '../src/features/updates/useUpdateStore';
 import { subscribeToSharedData } from '../src/services/receiptOcr';
-import { Animated, Easing, Platform, StatusBar, StyleSheet, View, Text, TextInput, LogBox, useWindowDimensions } from 'react-native';
+import { Animated, AppState, Easing, Platform, StatusBar, StyleSheet, View, Text, TextInput, LogBox, useWindowDimensions } from 'react-native';
 import * as Linking from 'expo-linking';
 import UpiConfirmModal from '../src/components/UpiConfirmModal';
 import { useUpiPaymentStore } from '../src/features/settlements/useUpiPaymentStore';
@@ -73,13 +74,24 @@ export default function RootLayout() {
     useUpiPaymentStore.getState().initUpiListener();
     const unsubscribeUpdate = useUpdateStore.getState().initUpdateListener();
     useUpdateStore.getState().checkUpdates().catch(() => {});
+    const appStateSub = AppState.addEventListener('change', nextState => {
+      if (nextState === 'active') {
+        useUpdateStore.getState().checkPendingPlayUpdate().catch(() => {});
+      }
+    });
 
     // Global listener for deep links (e.g. splityourtrip://join/CODE, splityourtrip://trip/ID, OAuth)
     const handleDeepLink = async (event: { url: string }) => {
       const url = event?.url;
       if (!url) return;
 
-      console.log('[RootLayout] Deep link received:', url);
+      // Expo Router owns file-backed trip routes. A second push can replace
+      // nested settings with the feed or create duplicate Back destinations.
+      const tripPath = tripLinkPath(url);
+      if (tripPath) {
+        if (tripPath.endsWith('/add')) useTripStore.getState().setVoiceModalOpen(false);
+        return;
+      }
 
       // 0. Voice expense shortcut from iOS Home Screen Widget
       if (url.includes('voice-expense') || url.includes('openVoice=true')) {
@@ -96,53 +108,6 @@ export default function RootLayout() {
         const code = parts[1]?.split(/[?#/]/)[0]?.trim();
         if (code) {
           router.push(`/join/${code}`);
-          return;
-        }
-      }
-
-      // 2. Direct trip links (e.g. splityourtrip://trip/ID or splityourtrip://trip/ID/add)
-      if (url.includes('/trip/')) {
-        const parts = url.split('/trip/')[1] || '';
-        const [tripPath, queryString] = parts.split('?');
-        const queryParams: Record<string, string> = {};
-        if (queryString) {
-          const searchParams = new URLSearchParams(queryString);
-          searchParams.forEach((v, k) => {
-            queryParams[k] = v;
-          });
-        }
-        if (tripPath.includes('/add')) {
-          const tripId = tripPath.split('/add')[0].trim();
-          if (tripId) {
-            useTripStore.getState().setVoiceModalOpen(false);
-            router.push({
-              pathname: `/trip/${tripId}/add` as any,
-              params: queryParams,
-            });
-            return;
-          }
-        }
-        if (tripPath.includes('/info')) {
-          const tripId = tripPath.split('/info')[0].trim();
-          if (tripId) {
-            router.push({
-              pathname: `/trip/${tripId}/info` as any,
-              params: queryParams,
-            });
-            return;
-          }
-        }
-        if (tripPath.includes('/expense/')) {
-          const [tripId, expensePart] = tripPath.split('/expense/');
-          const expenseId = expensePart?.split(/[?#/]/)[0]?.trim();
-          if (tripId?.trim() && expenseId) {
-            router.push(`/trip/${tripId.trim()}/expense/${expenseId}` as any);
-            return;
-          }
-        }
-        const tripId = tripPath.split(/[?#/]/)[0]?.trim();
-        if (tripId) {
-          router.push(`/trip/${tripId}`);
           return;
         }
       }
@@ -248,6 +213,7 @@ export default function RootLayout() {
       unsubscribeShared();
       notificationSub?.remove();
       unsubscribeUpdate();
+      appStateSub.remove();
     };
   }, []);
 
@@ -333,7 +299,7 @@ export default function RootLayout() {
           <Stack.Screen name="add-trip" options={{ headerShown: false }} />
           <Stack.Screen name="add-contact" options={{ headerShown: false }} />
           <Stack.Screen name="all-expenses" options={{ headerShown: false }} />
-          <Stack.Screen name="modal" options={{ presentation: 'modal' }} />
+          <Stack.Screen name="modal" options={{ headerShown: false, animation: 'none' }} />
         </Stack>
         <UpiConfirmModal />
         <CircularThemeTransition />

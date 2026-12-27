@@ -1,3 +1,5 @@
+import PrivateImage from './PrivateImage';
+import { CURRENT_APP_VERSION } from '../services/appUpdateService';
 import React, { useRef, useEffect } from 'react';
 import {
   View,
@@ -18,6 +20,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme/useThemeStore';
 import { useAuthStore } from '../features/auth/useAuthStore';
 import { useContactsStore } from '../features/contacts/useContactsStore';
+import { useAppTourStore } from '../features/onboarding/useAppTourStore';
 import { getCurrencyInfo } from '../services/currency';
 
 interface SidebarDrawerProps {
@@ -193,7 +196,7 @@ export default function SidebarDrawer({ visible, onClose }: SidebarDrawerProps) 
           >
             <View style={[styles.avatar, { backgroundColor: colors.primary, overflow: 'hidden' }]}>
               {profile?.avatar_url && !avatarError ? (
-                <Image
+                <PrivateImage
                   source={{ uri: profile.avatar_url }}
                   style={{ width: '100%', height: '100%' }}
                   resizeMode="cover"
@@ -305,6 +308,28 @@ export default function SidebarDrawer({ visible, onClose }: SidebarDrawerProps) 
 
             <TouchableOpacity
               style={[styles.menuItemRow, { borderBottomColor: colors.borderLight }]}
+              onPress={() => {
+                onClose();
+                setTimeout(() => {
+                  router.navigate('/(tabs)');
+                  useAppTourStore.getState().openTour(0);
+                }, 180);
+              }}
+            >
+              <View style={[styles.menuIconBox, { backgroundColor: colors.warningBg }]}>
+                <Ionicons name="compass" size={18} color={colors.warning} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.menuItemTitle, { color: colors.text }]}>App Guide & Tour</Text>
+                <Text style={[styles.menuItemSubtitle, { color: colors.textSecondary }]}>
+                  Step-by-step walkthrough of every feature
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.menuItemRow, { borderBottomColor: colors.borderLight }]}
               onPress={() => { onClose(); inviteFriend('Friend'); }}
             >
               <View style={[styles.menuIconBox, { backgroundColor: '#FEE2E2' }]}>
@@ -399,8 +424,8 @@ export default function SidebarDrawer({ visible, onClose }: SidebarDrawerProps) 
             ]}
           >
             <Text style={[styles.footerAppName, { color: colors.text }]}>Split Your Trip</Text>
-            <Text style={[styles.footerVersion, { color: colors.textMuted }]}>
-              v1.0.36 • Made with ❤️ by MJ Studios
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.footerVersion, { color: colors.textMuted }]}>
+              v{CURRENT_APP_VERSION} • Made with ❤️ by MJ Studios
             </Text>
           </View>
         </Animated.View>

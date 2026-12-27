@@ -17,6 +17,32 @@ export interface Profile {
   updated_at?: string;
 }
 
+export interface TripRouteStop {
+  id: string;
+  name: string;
+  address?: string | null;
+  latitude: number;
+  longitude: number;
+  /** Optional ISO date string (YYYY-MM-DD) */
+  date?: string | null;
+  /** Optional 24h time string (HH:mm) */
+  time?: string | null;
+  note?: string | null;
+  order: number;
+}
+
+export type LocationSuggestionCategory = 'place' | 'stay' | 'food' | 'stop' | 'meetup';
+
+export interface LocationSuggestionData {
+  name: string;
+  address?: string | null;
+  latitude: number;
+  longitude: number;
+  category?: LocationSuggestionCategory;
+  note?: string | null;
+  place_type?: string | null;
+}
+
 export interface Trip {
   id: string;
   name: string;
@@ -25,7 +51,8 @@ export interface Trip {
   end_date?: string | null;
   currency?: string;
   status?: 'active' | 'settled' | 'archived';
-  trip_type?: 'group' | 'friend_split' | 'personal';
+  parent_group_id?: string | null;
+  trip_type?: 'trip' | 'group' | 'friend_split' | 'personal';
   friend_id?: string;
   image_url?: string | null;
   invite_code?: string;
@@ -34,9 +61,16 @@ export interface Trip {
   updated_at?: string;
   /** Budget per person in Paise (integer). 0 or undefined = no budget set. */
   budget_per_person_paise?: number | null;
+  /** Primary trip destination selected on map */
+  destination_location?: string | null;
+  destination_latitude?: number | null;
+  destination_longitude?: number | null;
+  /** Planned trip route stops with date & time */
+  route_stops?: TripRouteStop[] | null;
 }
 
 export interface TripMember {
+  avatar_url?: string | null;
   id: string;
   trip_id: string;
   profile_id?: string;
@@ -61,11 +95,18 @@ export interface Invite {
 }
 
 export interface Expense {
+  allocationIssue?: 'payer' | 'participants';
+  syncState?: 'pending' | 'allocations' | 'confirmed' | 'unverified' | 'missingSplits' | 'edited';
+  localEditId?: string;
+  unverifiedSplits?: ExpenseSplit[];
+  createToken?: string;
   id: string;
   trip_id: string;
   paid_by: string; // profile_id or member_id
   amount: number; // in paise
-  description: string;
+  description: string; // Primary expense title
+  notes?: string | null; // Secondary description / auto-filled "Paid to ..."
+  paid_to?: string | null; // Extracted merchant/receiver name
   category: string;
   payment_mode?: PaymentMode;
   upi_txn_id?: string | null;
@@ -140,7 +181,7 @@ export interface TripMessage {
   sender_name?: string;
   message?: string;
   content?: string;
-  type?: 'text' | 'expense' | 'dispute' | 'system' | 'image' | 'video' | 'document' | 'audio' | 'payment_settlement' | 'payment_claim' | 'payment_request';
+  type?: 'text' | 'expense' | 'dispute' | 'dispute_resolved' | 'system' | 'image' | 'video' | 'document' | 'audio' | 'payment_settlement' | 'payment_claim' | 'payment_request' | 'location_suggestion';
   chat_type?: 'group' | 'individual' | 'trip' | 'user';
   media_url?: string;
   media_name?: string;
@@ -152,6 +193,8 @@ export interface TripMessage {
     trip_id?: string;
     trip_name?: string;
     description: string;
+    notes?: string | null;
+    paid_to?: string | null;
     amount: number;
     currency?: string;
     paid_by_name: string;
@@ -171,6 +214,8 @@ export interface TripMessage {
     disputed_at?: string;
     disputed_amount_paise?: number;
     disputed_date?: string;
+    resolved_by?: string | null;
+    resolved_at?: string | null;
     attachment_url?: string | null;
     screenshot_path?: string | null;
     attachment_name?: string | null;

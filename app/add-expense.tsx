@@ -1,3 +1,5 @@
+import { searchContacts } from '../src/services/contactSearch';
+import { ledgerKind } from '../src/services/tripIdentity';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   View,
@@ -23,6 +25,9 @@ import { useContactsStore, FriendContact } from '../src/features/contacts/useCon
 import { useAuthStore } from '../src/features/auth/useAuthStore';
 import { formatCurrencyAmount } from '../src/services/currency';
 import { DraggableBottomSheet } from '../src/components/DraggableBottomSheet';
+import LocationMapView from '../src/components/LocationMapView';
+import LocationPickerModal from '../src/components/LocationPickerModal';
+import type { SavedLocationMeta } from '../src/services/tripRouteService';
 
 const PAGE_SIZE = 12;
 
@@ -33,14 +38,49 @@ export default function AddExpenseScreen() {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const { user, profile } = useAuthStore();
-  const { trips, createTrip, findOrCreateFriendSplitTrip, isLoading: tripsLoading, fetchTrips, initTrips } = useTripStore();
-  const { contacts, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
+  const { trips, createTrip, findOrCreateFriendSplitTrip, getOrCreatePersonalTrip, isLoading: tripsLoading, fetchTrips, initTrips } = useTripStore();
+  const { contacts, deviceContacts, hasPermission, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
 
-  const { action, tripId, friendId } = useLocalSearchParams<{
+  const {
+    action,
+    tripId,
+    friendId,
+    tripName,
+    amount,
+    prefillAmount,
+    description,
+    prefillDescription,
+    title,
+    category,
+    prefillCategory,
+    voicePrompt,
+  } = useLocalSearchParams<{
     action?: string;
     tripId?: string;
     friendId?: string;
+    tripName?: string;
+    amount?: string;
+    prefillAmount?: string;
+    description?: string;
+    prefillDescription?: string;
+    title?: string;
+    category?: string;
+    prefillCategory?: string;
+    voicePrompt?: string;
   }>();
+
+  const resolvedPrefillAmount = prefillAmount || amount;
+  const resolvedPrefillDescription = prefillDescription || description || title;
+  const resolvedPrefillCategory = prefillCategory || category;
+
+  const prefillParams = useMemo(() => {
+    const p: Record<string, string> = {};
+    if (resolvedPrefillAmount) p.prefillAmount = resolvedPrefillAmount;
+    if (resolvedPrefillDescription) p.prefillDescription = resolvedPrefillDescription;
+    if (resolvedPrefillCategory) p.prefillCategory = resolvedPrefillCategory;
+    if (voicePrompt) p.voicePrompt = voicePrompt;
+    return p;
+  }, [resolvedPrefillAmount, resolvedPrefillDescription, resolvedPrefillCategory, voicePrompt]);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('trips');
   const [searchQuery, setSearchQuery] = useState('');
@@ -55,6 +95,8 @@ export default function AddExpenseScreen() {
   const [showCreateTripModal, setShowCreateTripModal] = useState(false);
   const [newTripName, setNewTripName] = useState('');
   const [newTripBudget, setNewTripBudget] = useState('');
+  const [newTripLocation, setNewTripLocation] = useState<SavedLocationMeta | null>(null);
+  const [showTripLocPicker, setShowTripLocPicker] = useState(false);
   const [creatingTrip, setCreatingTrip] = useState(false);
 
   // Inline "Add Contact" Modal
@@ -72,7 +114,7 @@ export default function AddExpenseScreen() {
     }
   }, [user?.id]);
 
-  // Handle direct query parameters (e.g. ?tripId=... or ?action=new-trip)
+  // Handle direct query parameters (e.g. ?tripId=..., ?tripName=..., ?amount=..., or ?action=new-trip)
   const handledActionRef = useRef(false);
   useEffect(() => {
     if (handledActionRef.current) return;
@@ -81,9 +123,25 @@ export default function AddExpenseScreen() {
       handledActionRef.current = true;
       router.replace({
         pathname: '/trip/[id]/add',
-        params: { id: tripId },
+        params: { id: tripId, ...prefillParams },
       });
       return;
+    }
+
+    if (tripName && trips.length > 0) {
+      const targetName = tripName.toLowerCase().trim();
+      const matchedTrip =
+        trips.find(t => t.name.toLowerCase().trim() === targetName) ||
+        trips.find(t => t.name.toLowerCase().includes(targetName));
+      if (matchedTrip) {
+        handledActionRef.current = true;
+        router.replace({
+          pathname: '/trip/[id]/add',
+          params: { id: matchedTrip.id, ...prefillParams },
+        });
+        return;
+      }
+      setSearchQuery(tripName);
     }
 
     if (action === 'new-trip') {
@@ -95,19 +153,13 @@ export default function AddExpenseScreen() {
       setActiveTab('friends');
       setShowAddContactModal(true);
     }
-  }, [action, tripId]);
+  }, [action, tripId, tripName, trips, prefillParams]);
 
   // Filtered group trips
   const groupTripsOnly = useMemo(() => {
     const seen = new Set<string>();
     return trips.filter(t => {
-      if (
-        t.trip_type === 'friend_split' ||
-        (t as any).is_friend_split ||
-        t.name.toLowerCase().startsWith('split with ')
-      ) {
-        return false;
-      }
+      if (!['group','trip'].includes(ledgerKind(t)) || (t.status && t.status !== 'active')) return false;
       if (seen.has(t.id)) return false;
       seen.add(t.id);
       return true;
@@ -149,20 +201,33 @@ export default function AddExpenseScreen() {
     return [...pendingList, ...regularList];
   }, [contacts]);
 
-  const filteredContacts = useMemo(() => {
-    if (!searchQuery.trim()) return sortedContacts;
-    const q = searchQuery.toLowerCase().trim();
-    return sortedContacts.filter(
-      c =>
-        c.name.toLowerCase().includes(q) ||
-        (c.phoneNumber && c.phoneNumber.includes(q))
-    );
-  }, [sortedContacts, searchQuery]);
+  const filteredContacts = useMemo(()=>searchQuery.trim() ? searchContacts(contacts,deviceContacts,searchQuery) : sortedContacts,[contacts,deviceContacts,searchQuery,sortedContacts]);
 
   const paginatedContacts = useMemo(
     () => filteredContacts.slice(0, friendsVisibleCount),
     [filteredContacts, friendsVisibleCount]
   );
+
+  // Select Personal (You) Expense Handler
+  const handleSelectPersonal = async () => {
+    if (isProcessing) return;
+    setIsProcessing(true);
+    setSelectedItemId('__personal__');
+    try {
+      const personalTrip = await getOrCreatePersonalTrip();
+      if (personalTrip) {
+        router.push({
+          pathname: '/trip/[id]/add',
+          params: { id: personalTrip.id, ...prefillParams },
+        });
+      }
+    } catch (e: any) {
+      Alert.alert('Error', e?.message || 'Could not open personal expense.');
+    } finally {
+      setIsProcessing(false);
+      setSelectedItemId(null);
+    }
+  };
 
   // Select Trip Handler
   const handleSelectTrip = (id: string) => {
@@ -172,7 +237,7 @@ export default function AddExpenseScreen() {
     setTimeout(() => {
       router.push({
         pathname: '/trip/[id]/add',
-        params: { id },
+        params: { id, ...prefillParams },
       });
     }, 50);
   };
@@ -187,7 +252,7 @@ export default function AddExpenseScreen() {
       if (targetTrip) {
         router.push({
           pathname: '/trip/[id]/add',
-          params: { id: targetTrip.id },
+          params: { id: targetTrip.id, ...prefillParams },
         });
       }
     } catch (e: any) {
@@ -211,20 +276,38 @@ export default function AddExpenseScreen() {
         newTripName.trim(),
         activeUser?.id,
         profile?.full_name || 'Me',
-        'group',
+        'trip',
         undefined,
         null,
         null,
         [],
-        budgetPaise
+        budgetPaise,
+        newTripLocation
+          ? {
+              destination_location: newTripLocation.name,
+              destination_latitude: newTripLocation.latitude,
+              destination_longitude: newTripLocation.longitude,
+              route_stops: [
+                {
+                  id: `stop_${Date.now().toString(36)}`,
+                  name: newTripLocation.name,
+                  address: newTripLocation.address || null,
+                  latitude: newTripLocation.latitude,
+                  longitude: newTripLocation.longitude,
+                  order: 0,
+                },
+              ],
+            }
+          : null
       );
       if (created) {
         setShowCreateTripModal(false);
         setNewTripName('');
         setNewTripBudget('');
+        setNewTripLocation(null);
         router.replace({
           pathname: '/trip/[id]/add',
-          params: { id: created.id },
+          params: { id: created.id, ...prefillParams },
         });
       } else {
         Alert.alert('Error', 'Failed to create trip. Please try again.');
@@ -252,7 +335,7 @@ export default function AddExpenseScreen() {
         setNewContactPhone('');
         router.replace({
           pathname: '/trip/[id]/add',
-          params: { id: targetTrip.id },
+          params: { id: targetTrip.id, ...prefillParams },
         });
       } else {
         Alert.alert('Error', 'Failed to set up 1-on-1 split. Please try again.');
@@ -267,18 +350,14 @@ export default function AddExpenseScreen() {
   // Scan AI Receipt
   const handleScanReceipt = async () => {
     try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert('Permission Needed', 'Photo access is required to scan receipt screenshots.');
-        return;
-      }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,
-        quality: 1.0,
+        quality: 0.85,
+        allowsMultipleSelection: false,
       });
 
-      if (!result.canceled && result.assets && result.assets.length > 0) {
+      if (!result.canceled && result.assets && result.assets.length > 0 && result.assets[0]?.uri) {
         router.push({
           pathname: '/shared-payment',
           params: { imageUri: result.assets[0].uri },
@@ -340,6 +419,70 @@ export default function AddExpenseScreen() {
         </TouchableOpacity>
       </View>
 
+      {Boolean(resolvedPrefillAmount || resolvedPrefillDescription || voicePrompt) && (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            paddingHorizontal: 16,
+            paddingVertical: 10,
+            backgroundColor: isDark ? 'rgba(59, 130, 246, 0.14)' : '#EFF6FF',
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+          }}
+        >
+          <Ionicons name="mic-outline" size={16} color={colors.primary} />
+          <Text
+            style={{ flex: 1, fontSize: 13, color: colors.text, fontWeight: '500' }}
+            numberOfLines={2}
+          >
+            {voicePrompt
+              ? `Voice: "${voicePrompt}"`
+              : `Ready to add${resolvedPrefillAmount ? ` ${formatCurrencyAmount(Math.round(parseFloat(resolvedPrefillAmount) * 100) || 0, profile?.currency || 'INR')}` : ''}${resolvedPrefillDescription ? ` • ${resolvedPrefillDescription}` : ''}`}
+          </Text>
+        </View>
+      )}
+
+      {/* Personal Expense (You) Always on Top */}
+      <View style={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 }}>
+        <TouchableOpacity
+          style={[
+            styles.actionBanner,
+            {
+              marginBottom: 0,
+              backgroundColor: isDark ? 'rgba(232, 236, 242, 0.08)' : '#F8FAFC',
+              borderColor: colors.primary,
+            },
+          ]}
+          onPress={handleSelectPersonal}
+          activeOpacity={0.8}
+          disabled={Boolean(selectedItemId)}
+        >
+          <View style={[styles.bannerIcon, { backgroundColor: colors.primaryLight }]}>
+            <Ionicons name="person" size={19} color={colors.primary} />
+          </View>
+          <View style={{ flex: 1, marginLeft: 12 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <Text style={[styles.bannerTitle, { color: colors.text }]}>
+                Personal Expense (You)
+              </Text>
+              <View style={{ backgroundColor: colors.primaryLight, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                <Text style={{ fontSize: 10, fontWeight: '700', color: colors.primary }}>PRIVATE</Text>
+              </View>
+            </View>
+            <Text style={[styles.bannerSub, { color: colors.textSecondary }]}>
+              Log an expense just for yourself (not split)
+            </Text>
+          </View>
+          {selectedItemId === '__personal__' ? (
+            <ActivityIndicator size="small" color={colors.primary} />
+          ) : (
+            <Ionicons name="chevron-forward" size={18} color={colors.primary} />
+          )}
+        </TouchableOpacity>
+      </View>
+
       {/* Mode Switcher Tabs */}
       <View style={[styles.tabsRow, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>
         <TouchableOpacity
@@ -364,7 +507,7 @@ export default function AddExpenseScreen() {
               { color: activeTab === 'trips' ? colors.primary : colors.textSecondary },
             ]}
           >
-            In a Trip ({groupTripsOnly.length})
+            Groups & trips
           </Text>
         </TouchableOpacity>
 
@@ -410,7 +553,7 @@ export default function AddExpenseScreen() {
           <TextInput
             style={[styles.searchInput, { color: colors.text }]}
             placeholder={
-              activeTab === 'trips' ? 'Search group trips...' : 'Search friends by name or phone...'
+              activeTab === 'trips' ? 'Search groups or trips...' : 'Search friends by name or phone...'
             }
             placeholderTextColor={colors.textMuted}
             value={searchQuery}
@@ -425,6 +568,7 @@ export default function AddExpenseScreen() {
         </View>
       </View>
 
+      {!hasPermission && activeTab !== 'trips' && <Text style={{color:colors.primary,padding:10}} onPress={()=>initContacts(true)}>Allow phone contacts</Text>}
       {/* Main Content Area */}
       {activeTab === 'trips' ? (
         <FlatList
@@ -495,7 +639,7 @@ export default function AddExpenseScreen() {
               </View>
               <View style={{ flex: 1, marginLeft: 12 }}>
                 <Text style={[styles.itemName, { color: colors.text }]} numberOfLines={1}>
-                  {trip.name}
+                  {ledgerKind(trip)==='group' ? 'Group' : 'Trip'} · {trip.name}
                 </Text>
                 <Text style={[styles.itemDetail, { color: colors.textSecondary }]}>
                   {trip.currency || 'INR'} • {new Date(trip.created_at).toLocaleDateString()}
@@ -698,6 +842,51 @@ export default function AddExpenseScreen() {
                 keyboardType="numeric"
               />
 
+              <Text style={[styles.inputLabel, { color: colors.textSecondary, marginTop: 12 }]}>
+                Destination on Map (Optional)
+              </Text>
+              {newTripLocation ? (
+                <View style={{ gap: 6, borderRadius: 12, padding: 8, backgroundColor: colors.inputBackground, borderWidth: 1, borderColor: colors.border }}>
+                  <LocationMapView
+                    latitude={newTripLocation.latitude}
+                    longitude={newTripLocation.longitude}
+                    markerCoords={{ latitude: newTripLocation.latitude, longitude: newTripLocation.longitude }}
+                    zoom={13}
+                    height={90}
+                    borderRadius={8}
+                    showControls={false}
+                    onPress={() => setShowTripLocPicker(true)}
+                  />
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Ionicons name="location" size={15} color={colors.primary} />
+                    <Text style={{ flex: 1, color: colors.text, fontWeight: '600', fontSize: 13 }} numberOfLines={1}>
+                      {newTripLocation.name}
+                    </Text>
+                    <TouchableOpacity onPress={() => setNewTripLocation(null)}>
+                      <Ionicons name="close-circle" size={18} color={colors.textMuted} />
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  style={[
+                    styles.dialogInput,
+                    {
+                      backgroundColor: colors.inputBackground,
+                      borderColor: colors.border,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                    },
+                  ]}
+                  onPress={() => setShowTripLocPicker(true)}
+                >
+                  <Ionicons name="map-outline" size={18} color={colors.primary} />
+                  <Text style={{ color: colors.primary, fontWeight: '600' }}>Select Location on Map</Text>
+                </TouchableOpacity>
+              )}
+
               <TouchableOpacity
                 style={[
                   styles.dialogSubmitBtn,
@@ -721,6 +910,25 @@ export default function AddExpenseScreen() {
               </TouchableOpacity>
             </View>
       </DraggableBottomSheet>
+
+      {showTripLocPicker && (
+        <LocationPickerModal
+          visible={showTripLocPicker}
+          onClose={() => setShowTripLocPicker(false)}
+          mode="location"
+          title="Select Trip Destination"
+          initialLocation={newTripLocation}
+          onConfirmLocation={sel => {
+            if (sel.latitude === null || sel.longitude === null) return;
+            setNewTripLocation({
+              name: sel.title || sel.label,
+              address: sel.subtitle || null,
+              latitude: sel.latitude,
+              longitude: sel.longitude,
+            });
+          }}
+        />
+      )}
 
       {/* ADD CONTACT MODAL */}
       <DraggableBottomSheet

@@ -1,3 +1,5 @@
+import PrivateImage from '../../../src/components/PrivateImage';
+import { ledgerKind } from '../../../src/services/tripIdentity';
 import React, { useEffect, useState, useCallback } from 'react';
 import {
   View,
@@ -38,6 +40,7 @@ import {
 import { AppStorage } from '../../../src/lib/storage';
 import { generateSettlementWhatsAppMessage } from '../../../src/services/shareMessage';
 import { calculateSettlement } from '../../../src/services/settle';
+import { expenseCardSplit } from '../../../src/services/split';
 import { formatCurrencyAmount } from '../../../src/services/currency';
 import { theme } from '../../../src/theme/colors';
 import { useTheme } from '../../../src/theme/useThemeStore';
@@ -45,9 +48,10 @@ import { useResponsive } from '../../../src/theme/responsive';
 import TripCoverBadge from '../../../src/components/TripCoverBadge';
 import { DraggableBottomSheet } from '../../../src/components/DraggableBottomSheet';
 import { useUpiPaymentStore } from '../../../src/features/settlements/useUpiPaymentStore';
-import { TripMember } from '../../../src/types/database';
+import { TripMember, TripRouteStop } from '../../../src/types/database';
+import TripMapAnalysis from '../../../src/components/TripMapAnalysis';
 
-type InfoTabKey = 'expenses' | 'members' | 'balances' | 'settle';
+type InfoTabKey = 'expenses' | 'route' | 'members' | 'balances' | 'settle';
 
 const PAGE_SIZE = 10;
 
@@ -76,6 +80,7 @@ export default function TripInfoScreen() {
     generateInviteCode,
     findOrCreateFriendSplitTrip,
     getOrCreatePersonalTrip,
+    updateTrip,
   } = useTripStore();
   const {
     contacts: storeContacts,
@@ -84,22 +89,22 @@ export default function TripInfoScreen() {
   } = useContactsStore();
 
   const initialTab: InfoTabKey =
-    tab === 'expenses' || tab === 'balances' || tab === 'settle' || tab === 'members'
+    tab === 'expenses' || tab === 'route' || tab === 'balances' || tab === 'settle' || tab === 'members'
       ? (tab as InfoTabKey)
       : 'expenses';
   const [activeTab, setActiveTab] = useState<InfoTabKey>(initialTab);
 
-  // Filter for this trip (safely match even if trip_id is missing or matches id)
+  // Require an exact ledger ID for every row.
   const members = React.useMemo(
-    () => rawMembers.filter(m => !m.trip_id || m.trip_id === id),
+    () => rawMembers.filter(m => m.trip_id === id),
     [rawMembers, id]
   );
   const expenses = React.useMemo(
-    () => rawExpenses.filter(e => !e.trip_id || e.trip_id === id),
+    () => rawExpenses.filter(e => e.trip_id === id),
     [rawExpenses, id]
   );
   const balances = React.useMemo(
-    () => (Array.isArray(rawBalances) ? rawBalances.filter(b => !b.trip_id || b.trip_id === id) : []),
+    () => (Array.isArray(rawBalances) ? rawBalances.filter(b => b.trip_id === id) : []),
     [rawBalances, id]
   );
 
@@ -184,13 +189,11 @@ export default function TripInfoScreen() {
     useCallback(() => {
       navLockRef.current = false;
       setActiveActionId(null);
-      if (tab === 'expenses' || tab === 'balances' || tab === 'settle' || tab === 'members') {
+      if (tab === 'expenses' || tab === 'route' || tab === 'balances' || tab === 'settle' || tab === 'members') {
         setActiveTab(tab as InfoTabKey);
       }
       if (id) {
-        loadTripDetails(id).then(() => {
-          loadFriendSplitData();
-        }).catch(() => {});
+        loadTripDetails(id).catch(() => {});
       }
     }, [id, tab, loadTripDetails])
   );
@@ -217,186 +220,22 @@ export default function TripInfoScreen() {
   const pausedExpenses = expenses.filter(e => e.is_paused || (e as any).status === 'paused' || e.is_disputed);
   const totalSpentPaise = activeExpenses.reduce((sum, e) => sum + e.amount, 0);
 
-  // Friend Split Detection & Cross-Trip Shared Data Integration
-  const isFriendSplit =
-    trip.trip_type === 'friend_split' ||
-    Boolean((trip as any).is_friend_split) ||
-    trip.name.toLowerCase().startsWith('split with ');
-
+  const isFriendSplit = ledgerKind(trip) === 'friend_split';
+  const viewer = findMyMember(members, user?.id, currentUserPhone);
+  const friendMemberObj = isFriendSplit && viewer ? members.find(m=>m.id!==viewer.id) : undefined;
   const cleanFriendName = isFriendSplit
-    ? trip.name.replace(/^split with\s+/i, '').trim() || 'Friend'
+    ? friendMemberObj?.display_name || trip.name.replace(/^split with\s+/i, '').trim() || 'Friend'
     : trip.name;
-
-  const [friendSharedExpenses, setFriendSharedExpenses] = useState<any[]>([]);
-  const [friendNetPaise, setFriendNetPaise] = useState<number>(0);
-  const [friendMemberObj, setFriendMemberObj] = useState<any>(null);
-  const [friendBreakdownTrips, setFriendBreakdownTrips] = useState<string[]>([]);
-  const [friendSplitLoading, setFriendSplitLoading] = useState(false);
-
-  const loadFriendSplitData = useCallback(async () => {
-    if (!isFriendSplit) return;
-    setFriendSplitLoading(true);
-
-    try {
-      const allTrips = useTripStore.getState().trips;
-      const contactsList = storeContacts;
-      const cleanName = cleanFriendName.toLowerCase();
-
-      // Find any phone from direct members or matched contacts
-      const tripFriendMember = members.find(
-        m => m.display_name.trim().toLowerCase() === cleanName || m.role !== 'admin'
-      );
-      const friendPhone = tripFriendMember?.phone_number || '';
-      const cleanFriendPhone = normalizePhone(friendPhone);
-
-      const matchedContact = contactsList.find(
-        c =>
-          (cleanFriendPhone && c.cleanPhone === cleanFriendPhone) ||
-          c.name.trim().toLowerCase() === cleanName
-      );
-      const targetProfileId = matchedContact?.profileId || tripFriendMember?.profile_id;
-      const targetPhone = cleanFriendPhone || matchedContact?.cleanPhone || '';
-
-      let totalNet = 0;
-      const collectedExpenses: any[] = [];
-      const breakdownLabels: string[] = [];
-      let foundFriendObj: any = tripFriendMember || null;
-
-      for (const t of allTrips) {
-        let tMembers: any[] = [];
-        let tExpenses: any[] = [];
-
-        try {
-          const raw = await AppStorage.getItem(`@splityourtrip_local_details_${t.id}`);
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            tMembers = Array.isArray(parsed.members) ? parsed.members : [];
-            tExpenses = Array.isArray(parsed.expenses) ? parsed.expenses : [];
-          }
-        } catch {}
-
-        if (tMembers.length === 0 && t.id === id) {
-          tMembers = members;
-        }
-        if (tExpenses.length === 0 && t.id === id) {
-          tExpenses = expenses;
-        }
-
-        if (tMembers.length === 0) continue;
-
-        const myMember = findMyMember(tMembers, user?.id, currentUserPhone) || tMembers[0];
-
-        const isDirectFriendTrip =
-          t.id === id ||
-          (t.trip_type === 'friend_split' &&
-            t.name.toLowerCase() === `split with ${cleanName}`);
-
-        const fMember = tMembers.find(m => {
-          if (m.id === myMember?.id) return false;
-          if (isDirectFriendTrip && tMembers.length === 2) return true;
-          if (targetProfileId && m.profile_id === targetProfileId) return true;
-          if (targetPhone && normalizePhone(m.phone_number) === targetPhone) return true;
-          return m.display_name.trim().toLowerCase() === cleanName;
-        });
-
-        if (!fMember || !myMember) continue;
-        if (!foundFriendObj) foundFriendObj = fMember;
-
-        const normalizedExps = normalizeExpensesForTrip(tExpenses, tMembers);
-        const tBalances = computeBalances(t.id, tMembers, normalizedExps);
-        const netRecord: Record<string, number> = {};
-        tBalances.forEach(b => {
-          netRecord[b.member_id] = b.net_balance;
-        });
-        const tripSettlements = calculateSettlement(netRecord);
-
-        let tripNetWithFriend = 0;
-        for (const s of tripSettlements) {
-          if (s.from === fMember.id && s.to === myMember.id) {
-            tripNetWithFriend += Number(s.amount) || 0;
-          } else if (s.from === myMember.id && s.to === fMember.id) {
-            tripNetWithFriend -= Number(s.amount) || 0;
-          }
-        }
-
-        if (tripNetWithFriend !== 0) {
-          totalNet += tripNetWithFriend;
-          const isSplit =
-            t.trip_type === 'friend_split' || t.name.toLowerCase().startsWith('split with ');
-          breakdownLabels.push(isSplit ? 'Direct Split' : t.name);
-        }
-
-        for (const exp of normalizedExps) {
-          const amt = Number(exp.amount) || 0;
-          const expSplits = exp.splits || [];
-          const isPayerMe =
-            (exp.payerName && myMember.display_name && exp.payerName.trim().toLowerCase() === myMember.display_name.trim().toLowerCase()) ||
-            (!exp.payerName && (
-              exp.paid_by === myMember.id ||
-              (myMember.profile_id && exp.paid_by === myMember.profile_id)
-            ));
-          const isPayerFriend =
-            (exp.payerName && fMember.display_name && exp.payerName.trim().toLowerCase() === fMember.display_name.trim().toLowerCase()) ||
-            (!exp.payerName && (
-              exp.paid_by === fMember.id ||
-              (fMember.profile_id && exp.paid_by === fMember.profile_id)
-            ));
-          const mySplit = expSplits.find((s: any) => s.member_id === myMember.id);
-          const friendSplit = expSplits.find((s: any) => s.member_id === fMember.id);
-
-          if (!isPayerMe && !isPayerFriend && !friendSplit) continue;
-
-          let impactPaise = 0;
-          if (isPayerMe && friendSplit) {
-            impactPaise = Number(friendSplit.amount) || 0;
-          } else if (isPayerFriend && mySplit) {
-            impactPaise = -(Number(mySplit.amount) || 0);
-          }
-
-          const isSplitTrip =
-            t.trip_type === 'friend_split' || t.name.toLowerCase().startsWith('split with ');
-          collectedExpenses.push({
-            id: exp.id,
-            trip_id: t.id,
-            trip_name: isSplitTrip ? 'Direct Split' : t.name,
-            description: exp.description,
-            amount: amt,
-            currency: t.currency || trip.currency || 'INR',
-            payment_mode: exp.payment_mode,
-            paid_by: exp.paid_by,
-            payerName: isPayerMe ? 'You' : (exp.payerName || fMember.display_name),
-            isMine: isPayerMe,
-            is_paused: Boolean(exp.is_paused || (exp as any).status === 'paused' || exp.is_disputed),
-            is_disputed: Boolean(exp.is_disputed),
-            status: (exp as any).status,
-            split_count: expSplits.length || tMembers.length,
-            category: exp.category || 'General',
-            impact_paise: impactPaise,
-            created_at: exp.created_at || exp.date || new Date().toISOString(),
-          });
-        }
-      }
-
-      collectedExpenses.sort(
-        (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
-      );
-
-      setFriendNetPaise(totalNet);
-      setFriendSharedExpenses(collectedExpenses);
-      setFriendMemberObj(foundFriendObj);
-      setFriendBreakdownTrips(breakdownLabels);
-    } catch (e) {
-      console.log('Error loading friend split data in info:', e);
-    } finally {
-      setFriendSplitLoading(false);
-    }
-  }, [isFriendSplit, cleanFriendName, id, members, expenses, storeContacts, trip.currency, user?.id]);
-
-  useEffect(() => {
-    if (isFriendSplit) {
-      loadFriendSplitData();
-    }
-  }, [isFriendSplit, loadFriendSplitData]);
+  const friendNetPaise = isFriendSplit
+    ? computeBalances(id,members,expenses).find(b=>b.member_id===viewer?.id)?.net_balance ?? 0
+    : 0;
+  const friendSharedExpenses = React.useMemo(()=>isFriendSplit && viewer
+    ? normalizeExpensesForTrip(expenses,members).map(exp=>{
+        const isMine=exp.paid_by===viewer.id;
+        return {...exp,isMine,trip_name:'Direct Split',
+          payerName:isMine?'You':cleanFriendName,...expenseCardSplit(exp,viewer.id)};
+      })
+    : [],[isFriendSplit,viewer,expenses,members,cleanFriendName]);
 
   const effectiveExpenses = isFriendSplit ? friendSharedExpenses : expenses;
   const [expenseSubFilter, setExpenseSubFilter] = useState<'all' | 'active' | 'paused'>('all');
@@ -1056,7 +895,39 @@ export default function TripInfoScreen() {
         );
       })() : null}
 
-      {/* Segmented Tab Bar: Expenses | Members | Balances | Settle Up */}
+      {/* Post-Trip Map Analysis Callout Banner when trip ends */}
+      {!isFriendSplit && (trip.status === 'settled' || trip.status === 'archived') && activeTab !== 'route' && (
+        <TouchableOpacity
+          activeOpacity={0.88}
+          onPress={() => setActiveTab('route')}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 10,
+            marginHorizontal: isSmall ? 12 : 16,
+            marginTop: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+            borderRadius: 12,
+            backgroundColor: isDark ? 'rgba(16, 185, 129, 0.14)' : '#ECFDF5',
+            borderWidth: 1,
+            borderColor: '#10B981',
+          }}
+        >
+          <Ionicons name="map" size={20} color="#10B981" />
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: colors.text, fontWeight: '700', fontSize: 13 }} numberOfLines={1}>
+              Trip Ended · View Route Expense Map
+            </Text>
+            <Text style={{ color: colors.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
+              See spending pins & receipt photos along your route
+            </Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color="#10B981" />
+        </TouchableOpacity>
+      )}
+
+      {/* Segmented Tab Bar: Expenses | Map | Members | Balances | Settle Up */}
       <View
         style={[
           styles.tabBar,
@@ -1088,6 +959,34 @@ export default function TripInfoScreen() {
             Expenses ({effectiveExpenses.length})
           </Text>
         </TouchableOpacity>
+
+        {!isFriendSplit && (
+          <TouchableOpacity
+            style={[
+              styles.tabItem,
+              activeTab === 'route' && [styles.tabActive, { borderBottomColor: colors.primary }],
+            ]}
+            onPress={() => setActiveTab('route')}
+          >
+            <Ionicons
+              name="map-outline"
+              size={16}
+              color={activeTab === 'route' ? colors.primary : colors.textSecondary}
+            />
+            <Text
+              style={[
+                styles.tabText,
+                { color: activeTab === 'route' ? colors.primary : colors.textSecondary },
+                activeTab === 'route' && styles.tabTextActive,
+              ]}
+              numberOfLines={1}
+              adjustsFontSizeToFit={true}
+              minimumFontScale={0.75}
+            >
+              Map
+            </Text>
+          </TouchableOpacity>
+        )}
 
         <TouchableOpacity
           style={[
@@ -1167,6 +1066,19 @@ export default function TripInfoScreen() {
           </Text>
         </TouchableOpacity>
       </View>
+
+      {/* TAB: ROUTE & EXPENSE MAP ANALYSIS */}
+      {activeTab === 'route' && !isFriendSplit && (
+        <TripMapAnalysis
+          trip={trip}
+          expenses={effectiveExpenses}
+          memberNamesMap={memberNamesMap}
+          onUpdateRouteStops={async (nextStops: TripRouteStop[]) => {
+            if (!id) return;
+            await updateTrip(id, { route_stops: nextStops });
+          }}
+        />
+      )}
 
       {/* TAB 0: EXPENSES (Paginated by 10, single loading indicator, tap opens expense details) */}
       {activeTab === 'expenses' && (
@@ -1275,7 +1187,7 @@ export default function TripInfoScreen() {
             }}
             onEndReachedThreshold={0.3}
             ListEmptyComponent={
-              tripStoreLoading || friendSplitLoading ? (
+              tripStoreLoading ? (
                 <View style={styles.emptyView}>
                   <ActivityIndicator size="large" color={colors.primary} />
                   <Text style={[styles.emptyTitle, { color: colors.text, marginTop: 10 }]}>
@@ -1391,6 +1303,14 @@ export default function TripInfoScreen() {
                     Paid by <Text style={{ fontWeight: '700', color: colors.text }}>{item.payerName}</Text>{' '}
                     • {(item.payment_mode || item.currency || 'INR').toUpperCase()}
                   </Text>
+                  {Boolean(item.location) && (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, marginTop: 2 }}>
+                      <Ionicons name="location-outline" size={11} color={colors.primary} />
+                      <Text style={{ fontSize: 11, color: colors.textSecondary, flexShrink: 1 }} numberOfLines={1}>
+                        {item.location}
+                      </Text>
+                    </View>
+                  )}
                 </View>
 
                 <View style={styles.expAmountCol}>
@@ -1545,7 +1465,7 @@ export default function TripInfoScreen() {
                     ]}
                   >
                     {((user?.id && (item.profile_id === user.id || item.user_id === user.id)) && profile?.avatar_url) || item.avatar_url ? (
-                      <Image
+                      <PrivateImage
                         source={{
                           uri: ((user?.id && (item.profile_id === user.id || item.user_id === user.id))
                             ? profile?.avatar_url
