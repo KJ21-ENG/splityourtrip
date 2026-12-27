@@ -1,5 +1,5 @@
 import { describe, expect, test } from '@jest/globals';
-import { paidRequestId, paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, requestPaidPaise, reserveClaimResponse } from '../src/services/paymentClaim';
+import { paidRequestId, paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, requestPaymentProgress, reserveClaimResponse } from '../src/services/paymentClaim';
 import type { Expense, TripMember, TripMessage } from '../src/types/database';
 
 const members: TripMember[] = ['Alex', 'Pat', 'Pat'].map((display_name, i) => ({
@@ -86,7 +86,16 @@ describe('payments made against a request', () => {
     id, trip_id: 'trip', category: 'settlement', paid_by: 'm0', amount, description: '', created_at: '',
     splits: [{ id: 's' + id, expense_id: id, member_id: 'm1', amount }], ...override,
   });
-  const total = (cards: TripMessage[], rows: Expense[]) => requestPaidPaise(request, cards, members, rows);
+  const total = (cards: TripMessage[], rows: Expense[]) => requestPaymentProgress(request, cards, members, rows).paid;
+
+  test('reopening a request offers only the part that is neither paid nor awaiting acceptance', () => {
+    const waiting = card({ requestId: request.id, amountPaise: 30000 });
+    const progress = (payment: TripMessage) => requestPaymentProgress(request, [payment], members, []);
+    expect(progress(waiting)).toEqual({ paid: 0, pending: 30000, remaining: 0 });
+    expect(progress(card({ requestId: request.id, amountPaise: 10000 })).remaining).toBe(20000);
+    expect(progress(card({ requestId: request.id, status: 'rejected' })).remaining).toBe(30000);
+    expect(progress(card({ requestId: request.id, receiverId: 'p2' })).remaining).toBe(30000);
+  });
 
   test('links only a payment from the person asked to the person asking', () => {
     expect(paidRequestId(request, members[0], members[1])).toBe('request');

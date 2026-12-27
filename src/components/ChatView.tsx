@@ -1,4 +1,4 @@
-import { paidRequestId, paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, requestPaidPaise, reserveClaimResponse } from '../services/paymentClaim';
+import { paidRequestId, paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, requestPaymentProgress, reserveClaimResponse } from '../services/paymentClaim';
 import { amountInput } from '../services/receiptAmountReview';
 import { linkedSettlement, messageData } from '../services/settlementLink';
 import { isSpending, spendingTotal } from '../services/spending';
@@ -4271,9 +4271,8 @@ export default function ChatView({
 
             const amountPaise = Number(pData.amountPaise || pData.amount_paise) || 0;
             const amtStr = formatCurrencyAmount(amountPaise, userCurrency);
-            const paidPaise = requestPaidPaise(item, requestPayments, tripMembers, tripExpenses);
-            const duePaise = Math.max(0, amountPaise - paidPaise);
-            const isPaid = paidPaise > 0 && duePaise === 0;
+            const { paid, pending, remaining } = requestPaymentProgress(item, requestPayments, tripMembers, tripExpenses);
+            const isPaid = amountPaise > 0 && paid >= amountPaise;
             const requesterName = pData.requesterName || item.sender_name || 'Member';
             const targetName = pData.targetName || 'Member';
             const note = pData.note;
@@ -4315,9 +4314,13 @@ export default function ChatView({
                     </Text>
                   ) : null}
 
-                  {paidPaise > 0 && !isPaid ? (
+                  {!isPaid && (paid > 0 || pending > 0) ? (
                     <Text style={[styles.settleNoteText, { color: colors.textSecondary }]}>
-                      {formatCurrencyAmount(paidPaise, userCurrency)} paid · {formatCurrencyAmount(duePaise, userCurrency)} left
+                      {[
+                        paid > 0 && `${formatCurrencyAmount(paid, userCurrency)} paid`,
+                        pending > 0 && `${formatCurrencyAmount(pending, userCurrency)} awaiting acceptance`,
+                        remaining > 0 && `${formatCurrencyAmount(remaining, userCurrency)} left`,
+                      ].filter(Boolean).join(' · ')}
                     </Text>
                   ) : null}
 
@@ -4326,10 +4329,10 @@ export default function ChatView({
                       <Ionicons name="checkmark-done" size={15} color={colors.success} style={{ marginRight: 6 }} />
                       <Text style={[styles.settleSuccessText, { color: colors.success }]}>Paid</Text>
                     </View>
-                  ) : isTargetMe ? (
+                  ) : !remaining ? null : isTargetMe ? (
                     <TouchableOpacity
                       style={[styles.payNowActionBtn, { backgroundColor: colors.primary }]}
-                      onPress={() => handleOpenPayModal(duePaise, pData.requesterMemberId || pData.requesterId, item)}
+                      onPress={() => handleOpenPayModal(remaining, pData.requesterMemberId || pData.requesterId, item)}
                     >
                       <Ionicons name="card" size={17} color={colors.textOnSilver || '#B5504F'} style={{ marginRight: 6 }} />
                       <Text style={[styles.payNowActionBtnText, { color: colors.textOnSilver || '#B5504F' }]}>Pay / Settle Up</Text>

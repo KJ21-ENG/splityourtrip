@@ -48,18 +48,29 @@ export function paidRequestId(
 }
 
 // Matches request_inbox: accepted payments count while their ledger entry is active.
-export function requestPaidPaise(
+export function requestPaymentProgress(
   request: TripMessage, payments: TripMessage[], members: TripMember[], expenses: readonly Expense[]
-): number {
+) {
   const roster = members.filter(m => m.trip_id === request.trip_id);
   const counted = new Set<string>();
   let paid = 0;
+  let pending = 0;
   for (const card of payments) {
     const data = messageData(card);
-    if (data.requestId !== request.id || data.status !== 'accepted') continue;
+    if (data.requestId !== request.id || card.trip_id !== request.trip_id) continue;
     const payer = roster.find(m => identifies(m, card.sender_id));
     const receiver = roster.find(m => identifies(m, request.sender_id));
     if (!payer || !receiver || paidRequestId(request, payer, receiver) !== request.id) continue;
+    // Wait for a decision before offering to pay the same part again.
+    if (data.status === 'pending') {
+      const claim = pendingClaimForReceiver(card, request.trip_id, roster, request.sender_id);
+      if (claim && !counted.has(card.id)) {
+        pending += claim.amountPaise;
+        counted.add(card.id);
+      }
+      continue;
+    }
+    if (data.status !== 'accepted') continue;
     const row = linkedSettlement(card, request.trip_id, expenses);
     if (!row || counted.has(row.id) || !identifies(payer, row.paid_by) || row.is_paused || row.is_disputed ||
         row.status === 'paused' || row.status === 'disputed') continue;
@@ -68,7 +79,9 @@ export function requestPaidPaise(
       if (identifies(receiver, share.member_id) && share.amount > 0) paid += share.amount;
     }
   }
-  return paid;
+  const data = messageData(request);
+  const amount = Number(data.amountPaise ?? data.amount_paise) || 0;
+  return { paid, pending, remaining: Math.max(0, amount - paid - pending) };
 }
 
 export function pendingClaimForReceiver(
