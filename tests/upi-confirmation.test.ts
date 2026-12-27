@@ -3,7 +3,7 @@ import { activateAccount } from '../src/lib/accountScope';
 import { useUpiPaymentStore, type PendingUpiPayment } from '../src/features/settlements/useUpiPaymentStore';
 
 const mockExpense = jest.fn(async (_row: Record<string,unknown>) => true);
-const mockMessage = jest.fn(async () => true);
+const mockMessage = jest.fn(async (..._args: unknown[]) => true);
 const mockUpload = jest.fn(async () => 'https://fixture.invalid/proof.jpg');
 const mockRecord = jest.fn(async () => ({ error: null }));
 const mockNotify = jest.fn();
@@ -128,4 +128,15 @@ test('restoring an account before the auth profile is ready preserves its own pe
   expect(state().pendingPayment).toEqual(next);
   expect(state().showConfirmModal).toBe(true);
   expect(mockExpense).not.toHaveBeenCalled();
+});
+
+test('a UPI payment started from a request keeps its link through to the settlement card', async () => {
+  useUpiPaymentStore.setState({ pendingPayment: null, showConfirmModal: false });
+  await state().startUpiPayment({
+    amountPaise: 30000, receiverName: 'Bea', fromMemberId: 'a', toMemberId: 'b', tripId: 'uuid-trip', requestId: 'uuid-request',
+  });
+  expect(await state().confirmAndSettle()).toBe(true);
+  expect(JSON.parse(String(mockMessage.mock.calls[0][3]))).toMatchObject({
+    type: 'payment_settlement', status: 'accepted', requestId: 'uuid-request',
+  });
 });

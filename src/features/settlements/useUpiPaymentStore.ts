@@ -23,6 +23,7 @@ export interface PendingUpiPayment {
   tripId: string;
   tripName?: string;
   currency?: string;
+  requestId?: string;
   initiatedAt: number;
 }
 
@@ -68,6 +69,7 @@ interface UpiPaymentState {
     tripId: string;
     tripName?: string;
     currency?: string;
+    requestId?: string;
   }) => Promise<boolean>;
   dismissConfirmModal: () => void;
   confirmAndSettle: (screenshotUri?: string | null, expectedPaymentId?: string) => Promise<boolean>;
@@ -148,6 +150,7 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
       tripId: params.tripId,
       tripName: params.tripName,
       currency: params.currency || 'INR',
+      requestId: params.requestId,
       initiatedAt: Date.now(),
     };
 
@@ -276,6 +279,7 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
           status: 'accepted',
           settledAt: new Date().toISOString(),
           tripId: pending.tripId,
+          requestId: pending.requestId,
           note: 'Paid via UPI auto-settlement',
           mediaUrl: cloudScreenshotUrl || screenshotUri || undefined,
           screenshotUrl: cloudScreenshotUrl || screenshotUri || undefined,

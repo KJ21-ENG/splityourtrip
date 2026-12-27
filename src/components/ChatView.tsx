@@ -1,6 +1,6 @@
-import { paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, reserveClaimResponse } from '../services/paymentClaim';
+import { paidRequestId, paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, requestPaidPaise, reserveClaimResponse } from '../services/paymentClaim';
 import { amountInput } from '../services/receiptAmountReview';
-import { linkedSettlement } from '../services/settlementLink';
+import { linkedSettlement, messageData } from '../services/settlementLink';
 import {mediaReference} from '../services/mediaPath';
 import {supabaseUrl} from '../lib/supabase';
 import PrivateImage, {useMediaUri,readableMedia,openPrivateMedia} from './PrivateImage';
@@ -387,6 +387,7 @@ export default function ChatView({
   const [payModalVisible, setPayModalVisible] = useState(false);
   const [payAmountText, setPayAmountText] = useState('');
   const [payTargetMemberId, setPayTargetMemberId] = useState<string>('');
+  const [payRequest, setPayRequest] = useState<TripMessage | undefined>();
   const [payScreenshotUri, setPayScreenshotUri] = useState<string | null>(null);
   const [payScreenshotBase64, setPayScreenshotBase64] = useState<string | null>(null);
   const [payNote, setPayNote] = useState('');
@@ -556,6 +557,10 @@ export default function ChatView({
   const tripExpenses = useMemo(
     () => expenses.filter(e => e.trip_id === tripId),
     [expenses, tripId]
+  );
+  const requestPayments = useMemo(
+    () => messages.filter(m => m.trip_id === tripId && messageData(m).requestId),
+    [messages, tripId]
   );
   const totalGroupSpendPaise = useMemo(
     () => tripExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0),
@@ -2010,7 +2015,8 @@ export default function ChatView({
   };
 
   // Open Pay Modal (with optional prefill amount and preselected target member)
-  const handleOpenPayModal = (prefillAmt?: number, targetMemberId?: string) => {
+  const handleOpenPayModal = (prefillAmt?: number, targetMemberId?: string, request?: TripMessage) => {
+    setPayRequest(request);
     setAttachmentModalVisible(false);
     setPayMemberSearch('');
     setPayPaymentMode('upi');
@@ -2156,6 +2162,7 @@ export default function ChatView({
       tripId,
       tripName: currentTrip?.name,
       currency: userCurrency,
+      requestId: paidRequestId(payRequest, payerMem, targetMem),
     });
   };
 
@@ -2196,6 +2203,7 @@ export default function ChatView({
       const targetName = targetMem.display_name;
       const payload = {
         ...paymentClaimFields(payerMem, targetMem, amountPaise, generateUUID()),
+        requestId: paidRequestId(payRequest, payerMem, targetMem),
         payerName: resolvedSenderName,
         receiverName: targetName,
         mediaUrl: remoteUrl || undefined,
@@ -4261,6 +4269,9 @@ export default function ChatView({
 
             const amountPaise = Number(pData.amountPaise || pData.amount_paise) || 0;
             const amtStr = formatCurrencyAmount(amountPaise, userCurrency);
+            const paidPaise = requestPaidPaise(item, requestPayments, tripMembers, tripExpenses);
+            const duePaise = Math.max(0, amountPaise - paidPaise);
+            const isPaid = paidPaise > 0 && duePaise === 0;
             const requesterName = pData.requesterName || item.sender_name || 'Member';
             const targetName = pData.targetName || 'Member';
             const note = pData.note;
@@ -4302,10 +4313,21 @@ export default function ChatView({
                     </Text>
                   ) : null}
 
-                  {isTargetMe ? (
+                  {paidPaise > 0 && !isPaid ? (
+                    <Text style={[styles.settleNoteText, { color: colors.textSecondary }]}>
+                      {formatCurrencyAmount(paidPaise, userCurrency)} paid · {formatCurrencyAmount(duePaise, userCurrency)} left
+                    </Text>
+                  ) : null}
+
+                  {isPaid ? (
+                    <View style={[styles.settleSuccessNotice, { backgroundColor: isDark ? 'rgba(16, 185, 129, 0.1)' : '#ECFDF5' }]}>
+                      <Ionicons name="checkmark-done" size={15} color={colors.success} style={{ marginRight: 6 }} />
+                      <Text style={[styles.settleSuccessText, { color: colors.success }]}>Paid</Text>
+                    </View>
+                  ) : isTargetMe ? (
                     <TouchableOpacity
                       style={[styles.payNowActionBtn, { backgroundColor: colors.primary }]}
-                      onPress={() => handleOpenPayModal(amountPaise, pData.requesterMemberId || pData.requesterId)}
+                      onPress={() => handleOpenPayModal(duePaise, pData.requesterMemberId || pData.requesterId, item)}
                     >
                       <Ionicons name="card" size={17} color={colors.textOnSilver || '#B5504F'} style={{ marginRight: 6 }} />
                       <Text style={[styles.payNowActionBtnText, { color: colors.textOnSilver || '#B5504F' }]}>Pay / Settle Up</Text>
