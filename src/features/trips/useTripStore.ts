@@ -4,6 +4,7 @@ import {
 } from '../../services/expenseMove';
 import { linkedSettlement, referencesExpense, messageData, uploadedPaymentProof } from '../../services/settlementLink';
 import {resolveRoute, syncRoute, type RouteBackend, type RouteChange} from '../../services/routeSync';
+import {cleanBudget, hasBudgetColumn, resolveBudget} from '../../services/tripBudget';
 import {cloudAttachment} from '../../services/mediaPath';
 import {accountEpoch,accountId,onAccountChange} from '../../lib/accountScope';
 import { create } from 'zustand';
@@ -863,6 +864,30 @@ export function computeBalances(
   });
 }
 
+// Sent apart from other trip fields so a server without the budget column still accepts those.
+async function syncBudget(tripId: string) {
+  const { trips, activeTrip } = useTripStore.getState();
+  const trip = trips.find(t => t.id === tripId) ?? (activeTrip?.id === tripId ? activeTrip : null);
+  if (!isSupabaseConfigured || !isValidUUID(tripId) || !trip?.budget_pending) return;
+  const session = tripSession;
+  const value = trip.budget_per_person_paise ?? null;
+  const res = await withTimeout(
+    supabase.from('trips').update({ budget_per_person_paise: value }).eq('id', tripId).select('id'),
+    3500
+  ).catch(() => null);
+  if (session !== tripSession || !res || res.error) return;
+  // No row means the trip is not uploaded yet, or this member may not edit it.
+  // In the second case stop retrying, so the next refresh shows the server's budget.
+  if (!res.data?.length && (trip as any)._pendingSync) return;
+  const confirm = (t: Trip) => t.id === tripId && (t.budget_per_person_paise ?? null) === value
+    ? { ...t, budget_pending: false } : t;
+  useTripStore.setState(state => ({
+    trips: state.trips.map(confirm),
+    activeTrip: state.activeTrip && confirm(state.activeTrip),
+  }));
+  await AppStorage.setItem(getUserTripsStorageKey(), JSON.stringify(useTripStore.getState().trips)).catch(() => {});
+}
+
 let tripSession = 0;
 let activeStoreUserId: string | null = null;
 
@@ -1114,12 +1139,14 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
               trip_type: remoteTrip.trip_type || localVersion.trip_type,
               friend_id: remoteTrip.friend_id || localVersion.friend_id,
               currency: remoteTrip.currency || localVersion.currency,
+              ...resolveBudget(remoteTrip, get().trips.find(t => t.id === remoteTrip.id) ?? localVersion),
               _synced: true,
               _pendingSync: false,
             } as any);
           } else {
             mergedTripsMap.set(remoteTrip.id, {
               ...remoteTrip,
+              ...resolveBudget(remoteTrip, get().trips.find(t => t.id === remoteTrip.id)),
               _synced: true,
               _pendingSync: false,
             } as any);
@@ -1145,7 +1172,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
               if (memberTripIds.includes(t.id)) mergedTripsMap.set(t.id, t);
               return;
             }
-            mergedTripsMap.set(t.id, t);
+            mergedTripsMap.set(t.id, { ...t, ...resolveBudget({}, t) });
             const syncedTrip: Trip = {
               ...t,
               created_by: t.created_by || targetUserId || '',
@@ -1220,6 +1247,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         const resolvedTrips = finalTrips;
         set({ trips: resolvedTrips, isLoading: false, isHydrated: true });
 
+        // Upload budgets saved while offline or before the server had the column.
+        remoteTrips.filter(hasBudgetColumn).forEach(t => { void syncBudget(t.id); });
+
         // Automatically prefetch & cache expenses, members and splits across all trips in background
         // and compute friend balances so Friends list is instantly populated without needing to open each trip!
         (async () => {
@@ -1293,7 +1323,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       invite_code: inviteCode,
       created_by: effectiveUserId,
       created_at: new Date().toISOString(),
-      budget_per_person_paise: budgetPerPersonPaise ?? null,
+      budget_per_person_paise: cleanBudget(budgetPerPersonPaise),
+      budget_pending: cleanBudget(budgetPerPersonPaise) !== null,
       destination_location: routeMeta?.destination_location ?? null,
       destination_latitude: routeMeta?.destination_latitude ?? null,
       destination_longitude: routeMeta?.destination_longitude ?? null,
@@ -1525,6 +1556,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
               .upsert(memberPayload, { onConflict: 'id' });
           }
         }
+        await syncBudget(newTripId);
       } catch (err: any) {
         console.warn('Supabase trip sync notice:', err?.message);
       }
@@ -1636,6 +1668,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     const updatedTrip: Trip = {
       ...target,
       ...updates,
+      ...(updates.budget_per_person_paise !== undefined
+        ? { budget_per_person_paise: cleanBudget(updates.budget_per_person_paise), budget_pending: true }
+        : {}),
       image_url: finalImageUrl,
       id: tripId,
       updated_at: new Date().toISOString(),
@@ -1734,6 +1769,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       } catch (e) {
         console.warn('Supabase updateTrip notice:', e);
       }
+      if (updates.budget_per_person_paise !== undefined) await syncBudget(tripId);
     }
 
     return updatedTrip;
@@ -1988,6 +2024,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
             localTrip?.destination_longitude ??
             null,
           route_stops: resolveRoute(tripData.route_stops,localRouteMeta?.route_stops,localTrip?.route_stops),
+          ...resolveBudget(tripData, get().trips.find(t => t.id === tripId) ?? localTrip),
         };
         if (viewerSession !== tripSession) return;
         if (Array.isArray(tripData.route_stops)) {

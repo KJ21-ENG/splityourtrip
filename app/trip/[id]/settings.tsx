@@ -83,7 +83,7 @@ export default function TripSettingsScreen() {
   const [startDate, setStartDate] = useState(trip?.start_date || '');
   const [endDate, setEndDate] = useState(trip?.end_date || '');
   const [budgetPerPerson, setBudgetPerPerson] = useState(
-    trip?.budget_per_person_paise ? String(Math.round(trip.budget_per_person_paise / 100)) : ''
+    trip?.budget_per_person_paise ? String(trip.budget_per_person_paise / 100) : ''
   );
   const [inviteCode, setInviteCode] = useState<string | null>(trip?.invite_code || null);
 
@@ -130,7 +130,7 @@ export default function TripSettingsScreen() {
       if (trip.start_date !== undefined) setStartDate(trip.start_date || '');
       if (trip.end_date !== undefined) setEndDate(trip.end_date || '');
       if (trip.budget_per_person_paise !== undefined) {
-        setBudgetPerPerson(trip.budget_per_person_paise ? String(Math.round(trip.budget_per_person_paise / 100)) : '');
+        setBudgetPerPerson(trip.budget_per_person_paise ? String(trip.budget_per_person_paise / 100) : '');
       }
       if (trip.invite_code) setInviteCode(trip.invite_code);
     }
