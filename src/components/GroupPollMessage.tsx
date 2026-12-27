@@ -375,6 +375,7 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                   {pollLocation.address}
                 </Text>
               )}
+              <Text style={{ color: c.textSecondary, fontSize: scaleFont(11) }}>This device only</Text>
             </View>
             <Text style={{ color: c.primary, fontWeight: '600', fontSize: scaleFont(11.5) }}>View map</Text>
           </View>
