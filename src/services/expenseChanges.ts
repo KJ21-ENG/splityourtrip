@@ -167,13 +167,13 @@ export async function sendChange(change: ExpenseChange, options: {
       const merchant = JSON.parse(String(fields.merchant_name));
       for (const key of disputeKeys) merchant[key] = current[key];
       fields.merchant_name = JSON.stringify(merchant);
-      if (change.localFile) {
-        const url = await uploadExpenseAttachment(tripId, expenseId, change.localFile);
-        guard();
-        if (url?.startsWith('http')) fields.attachment_url = fields.screenshot_path = url;
-        // Never blank the photo other members can still open.
-        else for (const key of Object.keys(fields)) if (/^(attachment_|screenshot_)/.test(key)) delete fields[key];
-      }
+    }
+    if (change.localFile) {
+      const url = await uploadExpenseAttachment(tripId, expenseId, change.localFile);
+      guard();
+      // A failed upload returns the local URI. Keep the entire edit queued for retry.
+      if (!url?.startsWith('http')) return 'waiting';
+      fields.attachment_url = fields.screenshot_path = url;
     }
     let request = supabase.from('expenses').update(fields).eq('id', expenseId).eq('trip_id', tripId);
     // Compare in the write itself so an edit made since the read wins.

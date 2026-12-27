@@ -30,7 +30,8 @@ jest.mock('../src/features/notifications/useNotificationStore', () => ({
 }));
 jest.mock('../src/services/imageUpload', () => ({
   persistLocalAttachment: async (uri: string | null) => uri,
-  uploadExpenseAttachment: async (_t: string, _e: string, uri: string) => mockNet.online ? 'https://files.test/receipt.jpg' : uri,
+  uploadExpenseAttachment: async (_t: string, _e: string, uri: string) =>
+    mockNet.online && !mockNet.fail?.('upload') ? 'https://files.test/receipt.jpg' : uri,
 }));
 jest.mock('../src/services/chatOutboxService', () => ({ chatOutbox: { onMessageSent: jest.fn() } }));
 jest.mock('../src/services/pushNotificationService', () => ({ sendPushNotificationToMembers: async () => {} }));
@@ -289,6 +290,10 @@ describe('an edit saved without a connection', () => {
     mockNet.online = false;
     await edit(80000, { attachmentUrl: 'file:///photo.jpg', attachmentName: 'Bill', attachmentType: 'image' });
     mockNet.online = true;
+    mockNet.fail = op => op === 'upload' ? 'offline' : undefined;
+    await refresh();
+    expect(cached().expenses[0]).toMatchObject({ syncState: 'edited', attachment_url: 'file:///photo.jpg' });
+    mockNet.fail = undefined;
     await refresh();
     expect(db.expenses[0].attachment_url).toBe('https://files.test/receipt.jpg');
   });

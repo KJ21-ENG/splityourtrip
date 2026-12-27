@@ -3939,7 +3939,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     } catch {}
 
     // Background upload attachment to Supabase storage if it's a local file
-    if (permanentAttachmentUri && (permanentAttachmentUri.startsWith('file:') || permanentAttachmentUri.startsWith('content:'))) {
+    if (!change && permanentAttachmentUri && (permanentAttachmentUri.startsWith('file:') || permanentAttachmentUri.startsWith('content:'))) {
       uploadExpenseAttachment(tripId, expenseId, permanentAttachmentUri)
         .then(async (remoteUrl) => {
           if (remoteUrl && remoteUrl.startsWith('http')) {
