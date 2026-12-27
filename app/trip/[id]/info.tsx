@@ -1,6 +1,6 @@
 import { contactForMember, includesContact, contactRows } from '../../../src/services/contactSearch';
 import PrivateImage from '../../../src/components/PrivateImage';
-import { ledgerKind } from '../../../src/services/tripIdentity';
+import { canEditRoute, ledgerKind } from '../../../src/services/tripIdentity';
 import React, { useEffect, useState, useCallback } from 'react';
 import {
   View,
@@ -1014,6 +1014,7 @@ export default function TripInfoScreen() {
           trip={trip}
           expenses={effectiveExpenses}
           memberNamesMap={memberNamesMap}
+          canEditRoute={canEditRoute(trip, viewer, user?.id)}
           onUpdateRouteStops={async (nextStops: TripRouteStop[]) => {
             if (!id) return;
             try {
