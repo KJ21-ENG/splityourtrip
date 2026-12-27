@@ -39,6 +39,7 @@ import {
   normalizePhone,
 } from '../../../src/features/contacts/useContactsStore';
 import { AppStorage } from '../../../src/lib/storage';
+import { showAlert } from '../../../src/lib/showAlert';
 import { generateSettlementWhatsAppMessage } from '../../../src/services/shareMessage';
 import { calculateSettlement } from '../../../src/services/settle';
 import { isSpending, spendingTotal } from '../../../src/services/spending';
@@ -645,14 +646,14 @@ export default function TripInfoScreen() {
       await loadTripDetails(id);
       useTripStore.getState().fetchTrips(user?.id);
 
-      Alert.alert(
+      showAlert(
         settlementRowSyncFailed ? 'Settlement saved locally' : 'Settled! 🎉',
         settlementRowSyncFailed
           ? `${formatCurrencyAmount(amountPaise, trip.currency)} settlement from ${fromName} to ${toName} was recorded on this device, but its cloud settlement record did not sync. Check your connection before relying on other devices.`
           : `${formatCurrencyAmount(amountPaise, trip.currency)} settlement from ${fromName} to ${toName} has been recorded and deducted from balances!`
       );
     } catch (e: any) {
-      Alert.alert('Error', e?.message || 'Could not record settlement.');
+      showAlert('Error', e?.message || 'Could not record settlement.');
     }
   };
 
@@ -1723,7 +1724,7 @@ export default function TripInfoScreen() {
                           },
                         ]}
                         onPress={() => {
-                          Alert.alert(
+                          showAlert(
                             'Record Cash Settlement',
                             `Record payment of ${formatCurrencyAmount(s.amount, trip.currency)} from ${fromName} to ${toName}? This will deduct from balances immediately.`,
                             [

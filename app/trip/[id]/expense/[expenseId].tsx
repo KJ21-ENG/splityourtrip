@@ -30,6 +30,7 @@ import {
 } from '../../../../src/features/trips/useTripStore';
 import { moveIncompleteMessage } from '../../../../src/services/expenseMove';
 import { useAuthStore } from '../../../../src/features/auth/useAuthStore';
+import { showAlert } from '../../../../src/lib/showAlert';
 import { useTheme } from '../../../../src/theme/useThemeStore';
 import { useResponsive } from '../../../../src/theme/responsive';
 import { AppStorage } from '../../../../src/lib/storage';
@@ -505,7 +506,7 @@ export default function BillDetailScreen() {
   const handleDeleteExpense = () => {
     if (!canEdit || !expense || !tripId || deleting) return;
 
-    Alert.alert(
+    showAlert(
       'Delete Bill',
       `Are you sure you want to delete "${expense.description}"? This will recalculate all member balances and remove this bill from the chat.`,
       [
@@ -519,14 +520,14 @@ export default function BillDetailScreen() {
               const currentUserName = profile?.full_name || profile?.name || 'Member';
               const synced = await deleteExpense(tripId, expense.id, currentUserName);
               if (synced) {
-                Alert.alert('Bill Deleted', 'The bill has been deleted.');
+                showAlert('Bill Deleted', 'The bill has been deleted.');
                 router.back();
               } else {
-                Alert.alert('Deleted on this device', 'The bill was removed locally, but the cloud deletion did not sync. Check your connection and refresh before using another device.');
+                showAlert('Deleted on this device', 'The bill was removed locally, but the cloud deletion did not sync. Check your connection and refresh before using another device.');
                 setDeleting(false);
               }
             } catch (e: any) {
-              Alert.alert('Error', e?.message || 'Could not delete bill.');
+              showAlert('Error', e?.message || 'Could not delete bill.');
               setDeleting(false);
             }
           },
