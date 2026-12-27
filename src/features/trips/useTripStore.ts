@@ -1622,23 +1622,22 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
   updateTrip: async (tripId: string, updates: Partial<Trip>) => {
     const authUser = useAuthStore.getState().user;
+    const epoch = accountEpoch();
+    const loaded = () => get().trips.find(t => t.id === tripId)
+      ?? (get().activeTrip?.id === tripId ? get().activeTrip : null);
+    let target = loaded();
+    if (!target && isSupabaseConfigured && isValidUUID(tripId)) {
+      // A trip just created on the server is not in memory yet. Read it, because
+      // the write below sends every column and guesses would replace real details.
+      const res = await withTimeout(
+        supabase.from('trips').select('*').eq('id', tripId).maybeSingle(),
+        3500
+      ).catch(() => null);
+      if (epoch !== accountEpoch() || useAuthStore.getState().user?.id !== authUser?.id) return null;
+      target = loaded() ?? (res?.data as Trip | null | undefined) ?? null;
+    }
+    if (!target) return null;
     const currentTrips = get().trips;
-    let target = currentTrips.find(t => t.id === tripId);
-    if (!target && get().activeTrip?.id === tripId) {
-      target = get().activeTrip!;
-    }
-    if (!target) {
-      target = {
-        id: tripId,
-        name: updates.name || 'Trip',
-        description: updates.description || '',
-        currency: updates.currency || 'INR',
-        status: updates.status || 'active',
-        image_url: updates.image_url || null,
-        created_by: authUser?.id || '',
-        created_at: new Date().toISOString(),
-      };
-    }
 
     if (target.trip_type === 'trip' && updates.status === 'settled' && target.status !== 'settled') {
       const roster = get().members.filter(m => m.trip_id === tripId);
