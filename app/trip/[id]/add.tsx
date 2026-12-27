@@ -1,4 +1,5 @@
 import PrivateImage from '../../../src/components/PrivateImage';
+import { isChangeWaiting } from '../../../src/services/expenseChanges';
 import { ledgerKind } from '../../../src/services/tripIdentity';
 import React, { useState } from 'react';
 import {
@@ -729,6 +730,9 @@ export default function AddExpenseScreen() {
 
     setSaving(false);
     if (success) {
+      if (expenseId && await isChangeWaiting(expenseId)) {
+        Alert.alert('Saved on this phone', 'Other members will see this change after your phone reconnects.');
+      }
       if (useLocation && locationName) {
         const parts = locationName.split(',').map(p => p.trim()).filter(Boolean);
         saveRecentLocation(

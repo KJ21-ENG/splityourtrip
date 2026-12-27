@@ -23,6 +23,7 @@ import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
+import { isChangeWaiting } from '../../../../src/services/expenseChanges';
 import {
   useTripStore,
   normalizeExpensesForTrip,
@@ -497,7 +498,11 @@ export default function BillDetailScreen() {
         ).catch(() => {});
       }
       setIsEditing(false);
-      Alert.alert('Bill Updated', 'The bill details and member balances have been updated.');
+      if (await isChangeWaiting(expense.id)) {
+        showAlert('Saved on this phone', 'Other members will see this change after your phone reconnects.');
+      } else {
+        showAlert('Bill Updated', 'The bill details and member balances have been updated.');
+      }
     } else {
       setErrorMsg('Could not update bill. Please try again.');
     }
@@ -518,12 +523,16 @@ export default function BillDetailScreen() {
             setDeleting(true);
             try {
               const currentUserName = profile?.full_name || profile?.name || 'Member';
-              const synced = await deleteExpense(tripId, expense.id, currentUserName);
-              if (synced) {
-                showAlert('Bill Deleted', 'The bill has been deleted.');
+              const deleted = await deleteExpense(tripId, expense.id, currentUserName);
+              if (deleted) {
+                if (await isChangeWaiting(expense.id)) {
+                  showAlert('Deleted on this phone', 'The bill will be removed for other members after your phone reconnects.');
+                } else {
+                  showAlert('Bill Deleted', 'The bill has been deleted.');
+                }
                 router.back();
               } else {
-                showAlert('Deleted on this device', 'The bill was removed locally, but the cloud deletion did not sync. Check your connection and refresh before using another device.');
+                showAlert('Bill not deleted', 'The bill is still in this trip. Refresh and try again.');
                 setDeleting(false);
               }
             } catch (e: any) {

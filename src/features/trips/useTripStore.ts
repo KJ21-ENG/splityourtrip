@@ -2,6 +2,10 @@ import {
   canResumeMoveSplits, cloudSourceMatches, durable, expenseVersion, matchesMovedExpense,
   moveKey, removeMovedSource, saveMove, type ExpenseMove,
 } from '../../services/expenseMove';
+import {
+  dropChange, expenseState, readChanges, removeExpenseCards, saveChange, sendChange,
+  type ChangeOutcome, type ExpenseChange,
+} from '../../services/expenseChanges';
 import { linkedSettlement, referencesExpense, messageData, uploadedPaymentProof } from '../../services/settlementLink';
 import { isSpending, spendingTotal } from '../../services/spending';
 import {resolveRoute, syncRoute, type RouteBackend, type RouteChange} from '../../services/routeSync';
@@ -121,6 +125,13 @@ export async function markExpenseDeleted(expenseId: string) {
     const list = Array.from(deletedExpenseIdsSet).slice(-500);
     await AppStorage.setItem('@splityourtrip_deleted_expense_ids', JSON.stringify(list));
   } catch {}
+}
+
+// Only for a deletion the server did not accept.
+async function unmarkExpenseDeleted(expenseId: string) {
+  deletedExpenseIdsSet.delete(expenseId);
+  await AppStorage.setItem('@splityourtrip_deleted_expense_ids',
+    JSON.stringify(Array.from(deletedExpenseIdsSet).slice(-500)));
 }
 
 // Deleted trip IDs tombstone set to prevent zombie resurrection across syncs and devices
@@ -680,6 +691,119 @@ async function retryCreates(tripId: string, expenses: Expense[], members: TripMe
   for (const exp of pending) {
     try { await uploadNewExpense(exp, members, uid); } catch { /* Keep queued for next refresh. */ }
   }
+}
+
+// Give the row back to the server's version unless it was edited again since.
+async function releaseEdit(change: ExpenseChange, epoch: number) {
+  const release = (row: Expense): Expense => row.id === change.expenseId && row.localEditId === change.id
+    ? { ...row, localEditId: undefined, syncState: 'confirmed' } : row;
+  useTripStore.setState(state => ({ expenses: state.expenses.map(release) }));
+  const key = '@splityourtrip_local_details_' + change.tripId;
+  const details = JSON.parse(await AppStorage.getItem(key) || '{}');
+  if (epoch === accountEpoch() && details.expenses?.some((row: Expense) => row.localEditId === change.id)) {
+    details.expenses = details.expenses.map(release);
+    await AppStorage.setItem(key, JSON.stringify(details));
+  }
+}
+
+function reportDroppedChange(change: ExpenseChange, outcome: ChangeOutcome) {
+  if (deletedTripIdsSet.has(change.tripId)) return;
+  const trip = useTripStore.getState().trips.find(t => t.id === change.tripId);
+  const amount = formatCurrencyAmount(change.amount, trip?.currency || 'INR');
+  const bill = `"${change.description}"`;
+  const message = change.kind === 'delete'
+    ? outcome === 'refused'
+      ? `The server did not accept the deletion of ${bill}, so it is back in the trip.`
+      : `Someone else changed ${bill} after you deleted it, so it is back in the trip. Delete it again if needed.`
+    : outcome === 'missing'
+      ? `${bill} was removed before your change to ${amount} could be saved.`
+      : outcome === 'refused'
+        ? `The server did not accept your change to ${amount} for ${bill}. The trip shows the saved version.`
+        : `Someone else changed ${bill} before your change to ${amount} was sent. The trip shows their version. Edit it again if needed.`;
+  try {
+    const { useNotificationStore } = require('../notifications/useNotificationStore');
+    useNotificationStore.getState().addNotification({
+      type: 'expense', title: change.kind === 'delete' ? 'Bill not deleted' : 'Bill change not saved',
+      message, tripId: change.tripId, tripName: trip?.name,
+    });
+  } catch {}
+}
+
+// One sender at a time, so an older edit can never land after a newer one.
+let sendingChanges: Promise<unknown> = Promise.resolve();
+// Resolves to what happened to `own`. A direct send skips the rest of the queue.
+function sendChanges(own?: ExpenseChange, direct = false): Promise<ChangeOutcome | undefined> {
+  const run = sendingChanges.then(async () => {
+    const epoch = accountEpoch();
+    const uid = useAuthStore.getState().user?.id;
+    const active = () => epoch === accountEpoch() && uid === useAuthStore.getState().user?.id;
+    const queue = own && direct ? [own] : Object.values(await readChanges());
+    if (!queue.length || !isSupabaseConfigured || !active()) return;
+    if (!direct && (!uid || (await supabase.auth.getSession()).data.session?.user.id !== uid)) return;
+    let result: ChangeOutcome | undefined;
+    for (const change of queue) {
+      const raw = await AppStorage.getItem('@splityourtrip_local_details_' + change.tripId);
+      const members: TripMember[] = (raw && JSON.parse(raw).members) ||
+        useTripStore.getState().members.filter(m => m.trip_id === change.tripId);
+      if (!active()) return;
+      const outcome = await sendChange(change, { direct, members, normalize: normalizeExpensesForTrip, active });
+      if (!active()) return;
+      if (change.id === own?.id) result = outcome;
+      if (outcome === 'waiting') continue;
+      if (change.kind === 'edit') await releaseEdit(change, epoch);
+      else if (outcome !== 'synced') await unmarkExpenseDeleted(change.expenseId);
+      if (!active()) return;
+      await dropChange(change.expenseId, change.id);
+      if (outcome !== 'synced') reportDroppedChange(change, outcome);
+    }
+    return result;
+  }).catch(() => undefined).finally(() => scheduleChangeRetry());
+  sendingChanges = run;
+  return run;
+}
+
+// A phone can regain its connection while the app stays on one screen, where
+// nothing else would refresh. The timer exists only while a change is waiting.
+let changeTimer: ReturnType<typeof setTimeout> | undefined;
+let changeDelay = 0;
+onAccountChange(() => {
+  clearTimeout(changeTimer);
+  changeTimer = undefined;
+  changeDelay = 0;
+  void scheduleChangeRetry();
+});
+async function scheduleChangeRetry() {
+  const epoch = accountEpoch();
+  const waiting = await readChanges().catch((): Awaited<ReturnType<typeof readChanges>> => ({}));
+  if (epoch !== accountEpoch() || changeTimer) return;
+  if (!Object.keys(waiting).length) { changeDelay = 0; return; }
+  changeDelay = Math.min(60000, changeDelay * 2 || 10000);
+  changeTimer = setTimeout(async () => {
+    changeTimer = undefined;
+    await sendChanges();
+    const left = await readChanges().catch(() => waiting);
+    const done = Object.values(waiting).filter(c => left[c.expenseId]?.id !== c.id).map(c => c.tripId);
+    if (!done.length || epoch !== accountEpoch()) return;
+    const store = useTripStore.getState();
+    await store.prefetchAllTripDetails(done, true);
+    if (store.activeTrip && done.includes(store.activeTrip.id)) await store.loadTripDetails(store.activeTrip.id, true);
+    try {
+      const { useContactsStore } = require('../contacts/useContactsStore');
+      const uid = useAuthStore.getState().user?.id;
+      useContactsStore.getState().computeFriendBalances(useTripStore.getState().trips, uid).catch(() => {});
+    } catch {}
+  }, changeDelay);
+}
+
+// A refresh writes back the list it started with. Keep any edit or deletion
+// that was saved while it waited for the server.
+async function keepNewChanges(tripId: string, rows: Expense[], started: Expense[] = []): Promise<Expense[]> {
+  const raw = await AppStorage.getItem('@splityourtrip_local_details_' + tripId);
+  const saved: Expense[] = (raw && JSON.parse(raw).expenses) || [];
+  const edited = saved.filter(row => row.syncState === 'edited' &&
+    !started.some(old => old.id === row.id && old.localEditId === row.localEditId));
+  return rows.filter(row => !deletedExpenseIdsSet.has(row.id))
+    .map(row => edited.find(e => e.id === row.id) ?? row);
 }
 
 // Self-healing helper that ensures every expense's paid_by and splits map to valid members of the trip
@@ -1956,6 +2080,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
         tripDetailsFetchTimestamps[tripId] = Date.now();
 
+        await sendChanges();
+        if (viewerSession !== tripSession) return;
+        // Sending can confirm a row, and the owner may have edited one meanwhile.
+        const latestDetails = await AppStorage.getItem(`@splityourtrip_local_details_${tripId}`);
+        if (viewerSession !== tripSession) return;
+        if (latestDetails) localDetails = JSON.parse(latestDetails);
+
         await retryCreates(tripId, localDetails?.expenses ?? [], localDetails?.members ?? []);
 
         // Wave 1: Fetch trip record, members, and expenses concurrently in parallel!
@@ -2253,10 +2384,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         });
       const validExpenseIdSet = new Set(finalExpenses.map(e => e.id));
 
-      // 9. Calculate balances using all merged & normalized splits
-      const calculatedBalances = computeBalances(tripId, finalMembers, finalExpenses);
-
-      // 10. Messages: query BOTH trip_messages and messages concurrently
+      // 9. Messages: query BOTH trip_messages and messages concurrently
       let tripMsgs: any[] = [];
       let rawMsgs: any[] = [];
       try {
@@ -2393,13 +2521,16 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       );
 
       if(viewerSession!==tripSession)return;
+      const currentExpenses = await keepNewChanges(tripId, finalExpenses, localDetails?.expenses);
+      const currentBalances = computeBalances(tripId, finalMembers, currentExpenses);
+      if(viewerSession!==tripSession)return;
       // Persist merged details back to AppStorage
       try {
         await AppStorage.setItem(
           `@splityourtrip_local_details_${tripId}`,
           JSON.stringify({
             members: finalMembers,
-            expenses: finalExpenses,
+            expenses: currentExpenses,
             messages: finalMessages,
           })
         );
@@ -2409,8 +2540,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       set(state => ({
         activeTrip: mergedActiveTrip,
         members: finalMembers,
-        expenses: finalExpenses,
-        balances: calculatedBalances,
+        expenses: currentExpenses,
+        balances: currentBalances,
         messages: finalMessages,
         isLoading: false,
         tripDetailsRevision: (state.tripDetailsRevision || 0) + 1,
@@ -2445,6 +2576,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     if (existing) return (await existing) && validIds.length === ids.length;
 
     const refresh = async () => {
+      await sendChanges();
+      if (viewerSession !== tripSession) return false;
       const [membersRes, expsRes] = await Promise.all([
         withTimeout(
           supabase.from('trip_members').select('*', { count: 'exact' }).in('trip_id', validIds),
@@ -2569,7 +2702,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           );
         }
 
-        const mergedExps = [...enrichedExps, ...cleanLocalExpenses];
+        const mergedExps = await keepNewChanges(tId, [...enrichedExps, ...cleanLocalExpenses], localDetails?.expenses);
 
         const localMembersOnly = (localDetails?.members || []).filter(
           (lm: any) => !tMembers.some((tm: any) => tm.id === lm.id || (lm.profile_id && tm.profile_id === lm.profile_id))
@@ -3466,6 +3599,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       userId,
       editorName,
     } = data;
+    const epoch = accountEpoch();
 
     const currentExpenses = get().expenses;
     const existingExpense = currentExpenses.find(e => e.id === expenseId && e.trip_id === tripId);
@@ -3521,21 +3655,28 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         ? (data.paidTo ? data.paidTo.trim() : null)
         : (existingExpense.paid_to ?? null);
 
+    const editId = generateUUID();
+    const editedSplits = computedSplits.map(s => ({
+      id: generateUUID(), expense_id: expenseId, member_id: s.memberId, amount: s.shareAmount,
+    }));
+
     // Build updated structured merchant_name to keep payer_id and splits perfectly in sync
     const structuredMerchantJson = JSON.stringify({
       ...disputeFields(existingExpense, {}),
+      edit_id: editId,
       payer_name: payerName,
       payer_id: resolvedPayerId,
       split_type: splitType,
       notes: resolvedNotes,
       paid_to: resolvedPaidTo,
-      splits: computedSplits.map(s => {
-        const participant = allCandidateMembers.find(m => m.id === s.memberId);
+      splits: editedSplits.map(s => {
+        const participant = allCandidateMembers.find(m => m.id === s.member_id);
         return {
-          member_id: s.memberId,
+          id: s.id,
+          member_id: s.member_id,
           profile_id: participant?.profile_id || null,
           display_name: participant?.display_name || 'Member',
-          amount: s.shareAmount,
+          amount: s.amount,
         };
       }),
     });
@@ -3549,6 +3690,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       permanentAttachmentUri !== undefined
         ? permanentAttachmentUri
         : (existingExpense.attachment_url || existingExpense.screenshot_path || null);
+    const attachmentChanged = data.attachmentUrl !== undefined &&
+      resolvedAttachmentUrl !== (existingExpense.attachment_url || existingExpense.screenshot_path || null);
     const resolvedAttachmentName =
       data.attachmentName !== undefined
         ? data.attachmentName
@@ -3560,7 +3703,6 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
     const creatorId = existingExpense.created_by || userId || payerProfileId || 'local_user';
 
-    const editId = generateUUID();
     const updatedExpense: Expense = {
       ...existingExpense,
       syncState: existingExpense.syncState === 'pending' ? 'pending' : 'edited',
@@ -3584,15 +3726,81 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       screenshot_path: resolvedAttachmentUrl,
       attachment_name: resolvedAttachmentName,
       attachment_type: resolvedAttachmentType,
-      splits: computedSplits.map(s => ({
-        id: generateUUID(),
-        expense_id: expenseId,
-        member_id: s.memberId,
-        amount: s.shareAmount,
-      })),
+      splits: editedSplits,
     };
 
-    const newExpenses = currentExpenses.map(e => (e.id === expenseId ? updatedExpense : e));
+    // Save the change for later before showing it as done.
+    let change: ExpenseChange | undefined;
+    let direct = true;
+    if (existingExpense.syncState !== 'pending' && isSupabaseConfigured && isValidUUID(tripId) && isValidUUID(expenseId)) {
+      const tripObj = get().trips.find(t => t.id === tripId) || get().activeTrip;
+      const guaranteedAuthUserId =
+        (useAuthStore.getState().user?.id && isValidUUID(useAuthStore.getState().user?.id)
+          ? useAuthStore.getState().user?.id
+          : null) ||
+        (tripObj?.created_by && isValidUUID(tripObj.created_by) ? tripObj.created_by : null) ||
+        'c190b7ba-767d-4c0e-9ec5-53ecd91d06c5';
+
+      const validPaidBy =
+        (payerMember?.profile_id && isValidUUID(payerMember.profile_id) ? payerMember.profile_id : null) ||
+        (isValidUUID(resolvedPayerId) ? resolvedPayerId : null) ||
+        guaranteedAuthUserId;
+      try {
+        const earlier = (await readChanges())[expenseId];
+        // Another member may have changed the bill since that first offline edit.
+        direct = !earlier;
+        change = {
+          id: editId, kind: 'edit', tripId, expenseId, amount: amountPaise, description: description.trim(),
+          base: earlier?.base ?? expenseState(normalizeExpensesForTrip([existingExpense], allCandidateMembers)[0]),
+          editIds: [...(earlier?.editIds ?? []), editId],
+          createToken: earlier?.createToken ??
+            (existingExpense.syncState === 'allocations' ? existingExpense.createToken : undefined),
+          // Only what this edit set. An unsent photo or place from the earlier one stays.
+          fields: { ...earlier?.fields, ...JSON.parse(JSON.stringify({
+            amount: amountPaise,
+            description: description.trim(),
+            category,
+            paid_by: validPaidBy,
+            merchant_name: structuredMerchantJson,
+            expense_type: 'manual',
+            payment_mode: paymentMode,
+            split_type: splitType,
+            location: data.location,
+            latitude: data.latitude,
+            longitude: data.longitude,
+            ...(attachmentChanged ? {
+              attachment_url: cloudAttachment(resolvedAttachmentUrl),
+              screenshot_path: cloudAttachment(resolvedAttachmentUrl),
+              attachment_name: resolvedAttachmentName,
+              attachment_type: resolvedAttachmentType,
+            } : {}),
+          })) },
+          shares: editedSplits.map(s => {
+            const profileId = allCandidateMembers.find(m => m.id === s.member_id)?.profile_id;
+            return {
+              id: s.id,
+              expense_id: expenseId,
+              profile_id: isValidUUID(profileId) ? profileId : null,
+              member_id: isValidUUID(s.member_id) ? s.member_id : null,
+              amount: s.amount,
+              share_amount: s.amount,
+              share_type: 'equal',
+            };
+          }),
+          localFile: !attachmentChanged ? earlier?.localFile
+            : resolvedAttachmentUrl && !cloudAttachment(resolvedAttachmentUrl) ? resolvedAttachmentUrl : undefined,
+        };
+        await saveChange(change);
+      } catch {
+        return false;
+      }
+      if (epoch !== accountEpoch()) return false;
+    }
+
+    // A refresh may have replaced the list while the change was being saved.
+    const latestExpenses = get().expenses;
+    const newExpenses = (latestExpenses.some(e => e.id === expenseId) ? latestExpenses : currentExpenses)
+      .map(e => (e.id === expenseId ? updatedExpense : e));
     const newBalances = computeBalances(tripId, get().members, newExpenses);
 
     set({ expenses: newExpenses, balances: newBalances });
@@ -3611,90 +3819,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       set({ personalExpensesTotalPaise: newTotal, personalExpensesCount: newExpenses.length });
     }
 
-    // Cloud update if configured. Local data remains saved if this fails.
-    if (existingExpense.syncState !== 'pending' && isSupabaseConfigured && isValidUUID(tripId) && isValidUUID(expenseId)) {
-      try {
-        const tripObj = get().trips.find(t => t.id === tripId) || get().activeTrip;
-        const guaranteedAuthUserId =
-          (useAuthStore.getState().user?.id && isValidUUID(useAuthStore.getState().user?.id)
-            ? useAuthStore.getState().user?.id
-            : null) ||
-          (tripObj?.created_by && isValidUUID(tripObj.created_by) ? tripObj.created_by : null) ||
-          'c190b7ba-767d-4c0e-9ec5-53ecd91d06c5';
-
-        const validPaidBy =
-          (payerMember?.profile_id && isValidUUID(payerMember.profile_id) ? payerMember.profile_id : null) ||
-          (isValidUUID(resolvedPayerId) ? resolvedPayerId : null) ||
-          guaranteedAuthUserId;
-
-        const { error: expenseUpdateError } = await supabase
-          .from('expenses')
-          .update({
-            amount: amountPaise,
-            description: description.trim(),
-            category,
-            paid_by: validPaidBy,
-            merchant_name: structuredMerchantJson,
-            expense_type: 'manual',
-            payment_mode: paymentMode,
-            split_type: splitType,
-            location: data.location !== undefined ? data.location : undefined,
-            latitude: data.latitude !== undefined ? data.latitude : undefined,
-            longitude: data.longitude !== undefined ? data.longitude : undefined,
-            attachment_url: cloudAttachment(resolvedAttachmentUrl),
-            screenshot_path: cloudAttachment(resolvedAttachmentUrl),
-            attachment_name: resolvedAttachmentName !== undefined ? resolvedAttachmentName : undefined,
-            attachment_type: resolvedAttachmentType !== undefined ? resolvedAttachmentType : undefined,
-          })
-          .eq('id', expenseId).eq('trip_id', tripId).select('id').single();
-        if (expenseUpdateError) throw expenseUpdateError;
-
-        const { error: deleteSplitsError } = await supabase
-          .from('expense_splits')
-          .delete()
-          .eq('expense_id', expenseId);
-        if (deleteSplitsError) throw deleteSplitsError;
-        if (computedSplits.length > 0) {
-          const splitInserts = computedSplits.map(s => {
-            const participant = allCandidateMembers.find(m => m.id === s.memberId);
-            const participantProfileId =
-              participant?.profile_id && isValidUUID(participant.profile_id)
-                ? participant.profile_id
-                : null;
-            const memberUuid = isValidUUID(s.memberId) ? s.memberId : null;
-            return {
-              id: generateUUID(),
-              expense_id: expenseId,
-              profile_id: participantProfileId,
-              member_id: memberUuid,
-              amount: s.shareAmount,
-              share_amount: s.shareAmount,
-              share_type: 'equal',
-            };
-          });
-
-          if (splitInserts.length > 0) {
-            const { error: insertSplitsError } = await supabase
-              .from('expense_splits')
-              .insert(splitInserts);
-            if (insertSplitsError) throw insertSplitsError;
-          }
-        }
-        // Clear only this edit after the parent and all shares were written.
-        const confirmed = (row: Expense): Expense => row.id === expenseId && row.localEditId === editId
-          ? { ...row, localEditId: undefined, syncState: 'confirmed' } : row;
-        set(state => ({ expenses: state.expenses.map(confirmed) }));
-        const key = '@splityourtrip_local_details_' + tripId;
-        const details = JSON.parse(await AppStorage.getItem(key) || '{}');
-        if (details.expenses?.some((row: Expense) => row.localEditId === editId)) {
-          details.expenses = details.expenses.map(confirmed);
-          await AppStorage.setItem(key, JSON.stringify(details));
-        }
-      } catch (err: any) {
-        console.log('updateExpense cloud update notice:', err?.message);
-      }
-    }
-
+    let postCard: (() => Promise<unknown>) | undefined;
     // Update existing chat message for this expense in place (do not send a new message!)
     try {
       const trip = get().trips.find(t => t.id === tripId);
@@ -3767,8 +3892,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           }
         } catch {}
 
-        // Cloud update if configured
-        if (isSupabaseConfigured && isValidUUID(existingMsg.id)) {
+        // Cloud update if configured. With a saved change, the card follows its bill.
+        if (change && isValidUUID(existingMsg.id)) {
+          change.card = { id: existingMsg.id, payload: updatedPayload };
+          await saveChange(change).catch(() => {});
+        } else if (isSupabaseConfigured && isValidUUID(existingMsg.id)) {
           try {
             await supabase
               .from('trip_messages')
@@ -3786,11 +3914,22 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         }
       } else {
         // Fallback: only if no message previously existed
-        await get().sendMessage(tripId, userId, editorName, updatedPayload);
+        postCard = () => get().sendMessage(tripId, userId, editorName, updatedPayload);
       }
     } catch (e) {
       console.log('updateExpense message sync notice:', e);
     }
+
+    if (epoch !== accountEpoch()) return false;
+    if (change) {
+      const outcome = await sendChanges(change, direct);
+      if (epoch !== accountEpoch()) return false;
+      if (outcome === 'changed' || outcome === 'missing' || outcome === 'refused') {
+        await get().loadTripDetails(tripId, true);
+        return false;
+      }
+    }
+    try { await postCard?.(); } catch {}
 
     // Recompute friend balances so Friends list stays in sync
     try {
@@ -3836,6 +3975,35 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     const targetExpense = visible ?? movedSource;
     if (!targetExpense || !matches(targetExpense)) return false;
     if (movedSource) movingExpenses.set(expenseId, null);
+    // Save an ordinary deletion for later before showing it as done. A move has
+    // its own recovery record and already removed the server's row.
+    let change: ExpenseChange | undefined;
+    let direct = true;
+    if (isSupabaseConfigured && isValidUUID(expenseId)) {
+      try {
+        if (plan) await dropChange(expenseId);
+        else {
+          const earlier = (await readChanges())[expenseId];
+          direct = !earlier;
+          change = {
+            id: generateUUID(), kind: 'delete', tripId, expenseId,
+            amount: targetExpense.amount, description: targetExpense.description,
+            base: earlier?.base ?? expenseState(normalizeExpensesForTrip([targetExpense],
+              get().members.filter(m => m.trip_id === tripId))[0]),
+            editIds: earlier?.editIds ?? [],
+            createToken: earlier?.createToken ?? (['pending', 'allocations'].includes(targetExpense.syncState ?? '')
+              ? targetExpense.createToken : undefined),
+            messageIds: get().messages.filter(row => isValidUUID(row.id) &&
+              referencesExpense(row, tripId, expenseId)).map(row => row.id),
+            settlement: targetExpense.category === 'settlement',
+          };
+          await saveChange(change);
+        }
+      } catch {
+        if (!plan) return false;
+      }
+      if (epoch !== accountEpoch()) return false;
+    }
 
     const isSettlement = targetExpense.category === 'settlement';
     const linkedMessageIds = new Set<string>();
@@ -3891,36 +4059,18 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     }
     if (epoch !== accountEpoch()) return false;
 
-    // Cloud delete if configured (offline-first: tombstone + local removal already succeeded)
-    if (isSupabaseConfigured && isValidUUID(expenseId)) {
+    if (change) {
+      const outcome = await sendChanges(change, direct);
+      if (epoch !== accountEpoch()) return false;
+      if (outcome === 'changed' || outcome === 'refused') {
+        await get().loadTripDetails(tripId, true);
+        return false;
+      }
+    } else if (plan && isSupabaseConfigured && isValidUUID(expenseId)) {
+      // A move already removed the verified parent and its cascading shares.
       try {
-        // A move already removed the verified parent and its cascading shares.
-        if (!plan) {
-          await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
-          const { error: expenseError } = await supabase.from('expenses').delete().eq('trip_id', tripId).eq('id', expenseId);
-          if (expenseError) console.log('deleteExpense cloud expense notice:', expenseError.message);
-        }
-        // Inspect candidate JSON before deletion. A text search alone can
-        // also match an unrelated note or a reference in another card.
-        for (const [table, column] of [['trip_messages', 'message'], ['messages', 'content']] as const) {
-          const ids = new Set(linkedMessageIds);
-          try {
-            const { data } = await supabase.from(table).select('id,' + column)
-              .eq('trip_id', tripId).ilike(column, '%' + expenseId + '%');
-            for (const row of (data ?? []) as unknown as TripMessage[]) {
-              if (isValidUUID(row.id) && referencesExpense(row, tripId, expenseId)) ids.add(row.id);
-            }
-          } catch {}
-          if (ids.size && epoch === accountEpoch()) {
-            await supabase.from(table).delete().eq('trip_id', tripId).in('id', Array.from(ids));
-          }
-        }
-
-        if (isSettlement) {
-          // New settlement rows share their expense UUID. Legacy records with
-          // unrelated IDs cannot safely be identified by their amount.
-          await supabase.from('settlement_payments').delete().eq('trip_id', tripId).eq('id', expenseId);
-        }
+        await removeExpenseCards(tripId, expenseId, Array.from(linkedMessageIds), isSettlement,
+          () => epoch === accountEpoch());
       } catch (err: any) {
         console.log('deleteExpense cloud notice:', err?.message);
       }
