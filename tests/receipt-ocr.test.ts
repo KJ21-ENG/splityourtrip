@@ -51,6 +51,18 @@ describe('Optimized receiptOcr pipeline', () => {
     const second = await extractPaymentFromScreenshot('/tmp/gpay_test_1.png');
     expect(second.parsed.amountPaise).toBe(78000);
     expect(mockRecognizeText).toHaveBeenCalledTimes(1);
+
+    mockRecognizeText.mockResolvedValueOnce('Payment successful\nPaid to Cafe\n2500');
+    const firstUnclear = await extractPaymentFromScreenshot('/tmp/unclear.png');
+    const cached = await extractPaymentFromScreenshot('/tmp/unclear.png');
+    for (const result of [firstUnclear, cached]) {
+      expect(result.parsed.amountChoicesPaise).toEqual([250000, 50000]);
+      expect(result.parsed.amountPaise).toBeUndefined();
+    }
+    expect(mockRecognizeText).toHaveBeenCalledTimes(2);
+    expect(mockManipulate).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalled();
   });
 
   test('localOnly option never calls cloud OCR even if native OCR yields empty text', async () => {
@@ -132,6 +144,14 @@ describe('Optimized receiptOcr pipeline', () => {
     const res = await extractPaymentFromScreenshot('/tmp/ios_gpay.png');
     expect(res.parsed.amountPaise).toBe(24500);
     expect(abortedSignals.length).toBe(1);
+    expect(mockInvoke).not.toHaveBeenCalled();
+
+    (global as any).fetch = jest.fn(async () => ({
+      json: async () => ({ ParsedResults: [{ ParsedText: 'Paid to Cafe\n7500' }] }),
+    }));
+    const ambiguous = await extractPaymentFromScreenshot('/tmp/ios_unclear.png');
+    expect(ambiguous.parsed.amountChoicesPaise).toEqual([750000, 50000]);
+    expect(ambiguous.parsed.amountPaise).toBeUndefined();
     expect(mockInvoke).not.toHaveBeenCalled();
 
     // Now test low-confidence / empty OCR hitting 404 cooldown

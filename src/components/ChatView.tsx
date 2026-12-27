@@ -1,3 +1,6 @@
+import { paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, reserveClaimResponse } from '../services/paymentClaim';
+import { amountInput } from '../services/receiptAmountReview';
+import { linkedSettlement } from '../services/settlementLink';
 import {mediaReference} from '../services/mediaPath';
 import {supabaseUrl} from '../lib/supabase';
 import PrivateImage, {useMediaUri,readableMedia,openPrivateMedia} from './PrivateImage';
@@ -75,16 +78,14 @@ import {
 import {
   useContactsStore,
   normalizePhone,
-  normalizeNameForMatch,
-  isSelfContact,
   FriendContact,
   getContactNameByPhone,
   getEffectiveContactName,
 } from '../features/contacts/useContactsStore';
 import { AppStorage } from '../lib/storage';
 import { calculateSettlement } from '../services/settle';
-import { formatCurrencyAmount } from '../services/currency';
-import { matchesContactName, cleanContactName } from '../services/voiceExpenseParser';
+import { formatCurrencyAmount, getCurrencyInfo } from '../services/currency';
+import { contactForMember } from '../services/contactSearch';
 import TripCoverBadge from './TripCoverBadge';
 import ChatFeedSkeleton, { ChatPaginationSkeleton } from './ChatFeedSkeleton';
 import GroupPollMessage from './GroupPollMessage';
@@ -102,7 +103,6 @@ import { useNotificationStore } from '../features/notifications/useNotificationS
 import ChatMediaGalleryModal, { ChatMediaItem } from './ChatMediaGalleryModal';
 import LocationPickerModal from './LocationPickerModal';
 import LocationSuggestionCard from './LocationSuggestionCard';
-import { addStopToTripRouteLocal } from '../services/tripRouteService';
 
 const PAGE_SIZE = 30;
 
@@ -188,7 +188,7 @@ export default function ChatView({
     addExpense,
     disputeExpense,
     resolveExpenseDispute,
-    updateTrip,
+    changeRoute,
   } = useTripStore();
   const {
     contacts,
@@ -647,21 +647,8 @@ export default function ChatView({
       const notMe = tripMembers.find(m => m.id !== myMember.id);
       if (notMe) return notMe;
     }
-    if (friendPhone) {
-      const friendNorm = normalizePhone(friendPhone);
-      const byPhone = tripMembers.find(
-        m => m.phone_number && normalizePhone(m.phone_number) === friendNorm
-      );
-      if (byPhone) return byPhone;
-    }
-    if (friendId) {
-      const byId = tripMembers.find(
-        m => m.id === friendId || m.profile_id === friendId || (m as any).user_id === friendId
-      );
-      if (byId) return byId;
-    }
-    return tripMembers.length > 1 ? (tripMembers[1] || tripMembers[0]) : undefined;
-  }, [tripMembers, myMember, friendPhone, friendId]);
+    return friendId ? tripMembers.find(m => m.id === friendId || (m.profile_id || m.user_id) === friendId) : undefined;
+  }, [tripMembers, myMember, friendId]);
 
   useEffect(() => {
     const effectivePhone = friendPhone || otherMember?.phone_number;
@@ -673,70 +660,19 @@ export default function ChatView({
 
   const matchedContact = useMemo(() => {
     if (isGroup) return undefined;
-    const cleanPhone = normalizePhone(friendPhone || displayPhone || otherMember?.phone_number);
-    const cleanTitle = (displayTitle || title).trim().toLowerCase();
-    const otherProfId = otherMember?.profile_id || (otherMember as any)?.user_id;
-
-    // Helper: Verify if contact's phone contradicts the current chat phone
-    const hasPhoneMismatch = (c: any) => {
-      if (!cleanPhone) return false;
-      const cPhone = c.cleanPhone || (c.phoneNumber ? normalizePhone(c.phoneNumber) : '');
-      if (!cPhone) return false;
-      return !(
-        cPhone === cleanPhone ||
-        (cleanPhone.length >= 6 && cPhone.endsWith(cleanPhone.slice(-10))) ||
-        (cPhone.length >= 6 && cleanPhone.endsWith(cPhone.slice(-10)))
-      );
-    };
-
-    // 1. Prioritize strict phone number match first
-    if (cleanPhone) {
-      const byPhone = contacts.find(c => {
-        const cPhone = c.cleanPhone || (c.phoneNumber ? normalizePhone(c.phoneNumber) : '');
-        return (
-          cPhone === cleanPhone ||
-          (cleanPhone.length >= 6 && cPhone.endsWith(cleanPhone.slice(-10))) ||
-          (cPhone.length >= 6 && cleanPhone.endsWith(cPhone.slice(-10)))
-        );
-      });
-      if (byPhone) return byPhone;
-    }
-
-    // 2. Match by ID only if contact does NOT have a contradicting phone number or name
-    return contacts.find(c => {
-      if (hasPhoneMismatch(c)) return false;
-      const cClean = cleanContactName(c.name);
-      const titleClean = cleanContactName(cleanTitle);
-      if (cClean && titleClean && cClean !== titleClean && !matchesContactName(titleClean, cClean)) {
-        // Name contradicts! (e.g. contact is Khushi, but chat title is Kush)
-        return false;
-      }
-      if (friendId && (c.id === friendId || c.profileId === friendId)) return true;
-      if (otherProfId && (c.id === otherProfId || c.profileId === otherProfId)) return true;
-      if (otherMember?.id && c.id === otherMember.id) return true;
-      return normalizeNameForMatch(c.name) === normalizeNameForMatch(cleanTitle);
-    });
-  }, [isGroup, friendId, friendPhone, displayPhone, otherMember, displayTitle, title, contacts]);
+    if (otherMember) return contactForMember(contacts, otherMember);
+    return contacts.find(c => c.defaultTripId === tripId && (!friendId || (c.profileId || c.id) === friendId));
+  }, [isGroup, friendId, otherMember, tripId, contacts]);
 
   useEffect(() => {
     if (!isGroup && otherMember) {
       const phone = friendPhone || otherMember.phone_number;
-      // Guard: Never set title to current user's own phone or name
-      const myNorm = currentUserPhone ? normalizePhone(currentUserPhone) : '';
-      const otherNorm = phone ? normalizePhone(phone) : '';
-      if (myNorm && otherNorm && myNorm === otherNorm) {
-        return;
-      }
       const effective = getEffectiveContactName({
         phoneNumber: phone,
         contactName: otherMember.display_name,
         displayName: otherMember.display_name,
         fallback: displayTitle,
       });
-      const myName = currentUserName?.trim().toLowerCase();
-      if (effective && myName && effective.trim().toLowerCase() === myName && myName !== 'you') {
-        return;
-      }
       if (effective && effective !== displayTitle && effective !== 'Friend' && effective !== 'Member') {
         setDisplayTitle(effective);
       }
@@ -995,10 +931,12 @@ export default function ChatView({
   const handleLinkFriendToContact = async (contact: FriendContact) => {
     setLinkingInProgress(true);
     try {
-      const myMember = findMyMember(tripMembers, user?.id, currentUserPhone) || tripMembers[0];
-      const otherMember = tripMembers.find(m => m.id !== myMember?.id);
+      if (!myMember || !otherMember || tripMembers.length !== 2) {
+        Alert.alert('Could not link contact', 'Refresh the chat and select the guest again.');
+        return;
+      }
 
-      await linkGuestWithContact({
+      const linked = await linkGuestWithContact({
         tripId,
         guestMemberId: otherMember?.id,
         guestName: displayTitle,
@@ -1010,6 +948,10 @@ export default function ChatView({
         },
       });
 
+      if (!linked) {
+        Alert.alert('Could not link contact', 'Refresh the member list and select an unlinked guest.');
+        return;
+      }
       setIsLinkedLocal(true);
       setDisplayTitle(contact.name);
       setDisplayPhone(contact.phoneNumber || 'Linked Contact');
@@ -2112,9 +2054,9 @@ export default function ChatView({
     // Prefill amount: either explicit prefillAmt, or debt owed
     let defaultAmount = '';
     if (prefillAmt !== undefined && prefillAmt > 0) {
-      defaultAmount = (prefillAmt / 100).toString();
+      defaultAmount = amountInput(prefillAmt);
     } else if (!isGroup && effectiveFriendNetPaise < 0) {
-      defaultAmount = (Math.abs(effectiveFriendNetPaise) / 100).toString();
+      defaultAmount = amountInput(Math.abs(effectiveFriendNetPaise));
     } else if (isGroup && chosenTargetId) {
       const netRecord: Record<string, number> = {};
       const safeBalances = Array.isArray(balances) ? balances : [];
@@ -2126,7 +2068,7 @@ export default function ChatView({
       const settlements = calculateSettlement(netRecord);
       const specificDebt = settlements.find(s => s.from === myMember?.id && s.to === chosenTargetId);
       if (specificDebt && specificDebt.amount > 0) {
-        defaultAmount = (specificDebt.amount / 100).toString();
+        defaultAmount = amountInput(specificDebt.amount);
       }
     }
     setPayAmountText(defaultAmount);
@@ -2138,9 +2080,9 @@ export default function ChatView({
     setAttachmentModalVisible(false);
     let defaultAmount = '';
     if (prefillAmt !== undefined && prefillAmt > 0) {
-      defaultAmount = (prefillAmt / 100).toString();
+      defaultAmount = amountInput(prefillAmt);
     } else if (effectiveFriendNetPaise > 0) {
-      defaultAmount = (effectiveFriendNetPaise / 100).toString();
+      defaultAmount = amountInput(effectiveFriendNetPaise);
     }
     setRequestAmountText(defaultAmount);
     const defaultTargetId = otherMember?.id || tripMembers.find(m => m.id !== myMember?.id)?.id || '';
@@ -2190,25 +2132,18 @@ export default function ChatView({
   };
 
   const handleLaunchUpiAndSettleChat = async () => {
-    const numAmt = parseFloat(payAmountText);
-    if (!numAmt || numAmt <= 0) {
-      Alert.alert('Invalid Amount', 'Please enter a valid payment amount.');
+    const amountPaise = paymentAmount(payAmountText);
+    if (!amountPaise) {
+      Alert.alert('Invalid Amount', 'Enter a positive amount with up to two decimal places.');
       return;
     }
-    const amountPaise = Math.round(numAmt * 100);
-    const curUserId = user?.id || 'local_user';
-    const payerMem =
-      myMember ||
-      findMyMember(tripMembers, curUserId, currentUserPhone) ||
-      tripMembers.find(m => m.profile_id === curUserId || (m as any).user_id === curUserId) ||
-      tripMembers[0];
-    const targetMem =
-      tripMembers.find(m => m.id === payTargetMemberId) ||
-      otherMember ||
-      selectableMembers[0] ||
-      tripMembers.find(m => m.id !== payerMem?.id) ||
-      tripMembers[0];
-    const targetName = targetMem?.display_name || activeReceiverName || 'Member';
+    const parties = paymentParties(tripMembers, tripId, currentUserId, payTargetMemberId);
+    if (!parties) {
+      Alert.alert('Payment unavailable', 'Please check the recipient and your membership.');
+      return;
+    }
+    const { payer: payerMem, receiver: targetMem } = parties;
+    const targetName = targetMem.display_name;
 
     setPayModalVisible(false);
 
@@ -2216,7 +2151,7 @@ export default function ChatView({
       amountPaise,
       receiverName: targetName,
       receiverPhone: targetMem?.phone_number,
-      fromMemberId: payerMem?.id || curUserId,
+      fromMemberId: payerMem.id,
       toMemberId: targetMem?.id,
       tripId,
       tripName: currentTrip?.name,
@@ -2225,19 +2160,19 @@ export default function ChatView({
   };
 
   const handleSubmitPayment = async () => {
-    const numAmt = parseFloat(payAmountText);
-    if (!numAmt || numAmt <= 0) {
-      Alert.alert('Invalid Amount', 'Please enter a valid payment amount.');
+    const amountPaise = paymentAmount(payAmountText);
+    if (!amountPaise) {
+      Alert.alert('Invalid Amount', 'Enter a positive amount with up to two decimal places.');
       return;
     }
-    if (isGroup && selectableMembers.length > 0 && !payTargetMemberId) {
-      Alert.alert('Select Friend', 'Please select which friend you are paying.');
+    const parties = paymentParties(tripMembers, tripId, currentUserId, payTargetMemberId);
+    if (!parties) {
+      Alert.alert('Payment unavailable', 'Please check the recipient and your membership.');
       return;
     }
-
+    const { payer: payerMem, receiver: targetMem } = parties;
     setIsSubmittingPayment(true);
     try {
-      const amountPaise = Math.round(numAmt * 100);
       let remoteUrl: string | undefined = undefined;
 
       // Screenshot is NOT compulsory! Only upload if provided
@@ -2258,44 +2193,20 @@ export default function ChatView({
       }
       if(payScreenshotUri&&!remoteUrl)throw Error('Could not upload proof. Retry or remove the screenshot.');
 
-      const payerMem =
-        myMember ||
-        findMyMember(tripMembers, currentUserId, currentUserPhone) ||
-        tripMembers.find(m => m.profile_id === currentUserId || (m as any).user_id === currentUserId) ||
-        tripMembers[0];
-      const targetMem =
-        tripMembers.find(m => m.id === payTargetMemberId) ||
-        otherMember ||
-        selectableMembers[0] ||
-        tripMembers.find(m => m.id !== payerMem?.id) ||
-        tripMembers[0];
-      const targetName = targetMem?.display_name || 'Member';
-      const claimId = `claim_${Date.now()}`;
-      const targetDesc = `${payPaymentMode === 'cash' ? '💵 Cash' : '📱 UPI'} Settlement: ${resolvedSenderName} paid ${targetName}`;
-
+      const targetName = targetMem.display_name;
       const payload = {
-        type: 'payment_settlement',
-        claimId,
-        amountPaise,
-        payerId: currentUserId,
-        payerMemberId: payerMem?.id,
+        ...paymentClaimFields(payerMem, targetMem, amountPaise, generateUUID()),
         payerName: resolvedSenderName,
-        payerPhone: (user as any)?.phone || (profile as any)?.phone_number || null,
-        receiverId: targetMem?.profile_id || targetMem?.id,
-        receiverMemberId: targetMem?.id,
         receiverName: targetName,
-        receiverPhone: targetMem?.phone_number || null,
         mediaUrl: remoteUrl || undefined,
         screenshotUrl: remoteUrl || undefined,
         paymentMode: payPaymentMode,
         note: payNote.trim() || undefined,
-        status: 'pending',
         isTripRelated: isGroup,
-        tripId,
         tripName: currentTrip?.name || undefined,
       };
 
-      await sendMessage(
+      const queued = await sendMessage(
         tripId,
         currentUserId,
         resolvedSenderName,
@@ -2310,23 +2221,12 @@ export default function ChatView({
         isGroup ? 'group' : 'individual'
       );
 
-      // Trigger high-priority notification to receiver
-      useNotificationStore.getState().addNotification({
-        type: 'payment_claim',
-        title: `💸 ${payPaymentMode === 'cash' ? '💵 Cash' : '📱 UPI'} Payment: ${formatCurrencyAmount(amountPaise, userCurrency)}`,
-        message: `${resolvedSenderName} recorded a payment of ${formatCurrencyAmount(amountPaise, userCurrency)} to ${targetName}. Tap to verify and accept.`,
-        tripId,
-        amountPaise,
-        senderId: currentUserId,
-        senderName: resolvedSenderName,
-        screenshotUrl: remoteUrl || undefined,
-      });
-
+      if (!queued) throw new Error('Could not queue this payment. Please check your account.');
       setPayModalVisible(false);
 
       Alert.alert(
-        'Payment Sent! 🎉',
-        `A pending ${payPaymentMode.toUpperCase()} payment of ${formatCurrencyAmount(amountPaise, userCurrency)} has been sent to ${targetName}.\n\nWhen they accept, it will be automatically deducted from your balances.`,
+        'Payment recorded',
+        `A pending ${payPaymentMode.toUpperCase()} payment of ${formatCurrencyAmount(amountPaise, userCurrency)} for ${targetName} is in this chat.\n\nWhen they accept, it will be automatically deducted from your balances.`,
         [{ text: 'OK' }]
       );
 
@@ -2341,23 +2241,27 @@ export default function ChatView({
   };
 
   const handleSubmitRequestMoney = async () => {
-    const numAmt = parseFloat(requestAmountText);
-    if (!numAmt || numAmt <= 0) {
-      Alert.alert('Invalid Amount', 'Please enter a valid amount.');
+    const amountPaise = paymentAmount(requestAmountText);
+    if (!amountPaise) {
+      Alert.alert('Invalid Amount', 'Enter a positive amount with up to two decimal places.');
+      return;
+    }
+    const parties = paymentParties(tripMembers, tripId, currentUserId, requestTargetMemberId);
+    if (!parties) {
+      Alert.alert('Request unavailable', 'Please check the recipient and your membership.');
       return;
     }
 
     setIsSubmittingRequest(true);
     try {
-      const amountPaise = Math.round(numAmt * 100);
-      const targetMem = tripMembers.find(m => m.id === requestTargetMemberId) || otherMember || tripMembers[0];
+      const targetMem = parties.receiver;
       const targetName = targetMem?.display_name || 'Member';
 
       const payload = {
         type: 'payment_request',
         amountPaise,
         requesterId: currentUserId,
-        requesterMemberId: myMember?.id,
+        requesterMemberId: parties.payer.id,
         requesterName: resolvedSenderName,
         targetId: targetMem?.profile_id || targetMem?.id,
         targetMemberId: targetMem?.id,
@@ -2377,7 +2281,7 @@ export default function ChatView({
 
       useNotificationStore.getState().addNotification({
         type: 'payment_request',
-        title: `💸 Payment Request: ₹${(amountPaise / 100).toFixed(0)}`,
+        title: `💸 Payment Request: ${formatCurrencyAmount(amountPaise, userCurrency)}`,
         message: `${resolvedSenderName} requested ${formatCurrencyAmount(amountPaise, userCurrency)} from you.`,
         tripId,
         amountPaise,
@@ -2398,41 +2302,20 @@ export default function ChatView({
 
   const handleAcceptPayment = async (item: TripMessage) => {
     let settlementRowSyncFailed = false;
-    let payload: any = item.payload;
-    if (!payload && item.content && item.content.startsWith('{')) {
-      try { payload = JSON.parse(item.content); } catch {}
-    }
-    if (!payload && item.message && item.message.startsWith('{')) {
-      try { payload = JSON.parse(item.message); } catch {}
-    }
-    payload = payload || {};
-
-    const amountPaise = Number(payload.amountPaise || payload.amount_paise) || 0;
-    if (amountPaise <= 0) return;
-
+    const claim = reserveClaimResponse(item, useTripStore.getState(), tripId, currentUserId);
+    if (!claim) return;
+    const { amountPaise, receiver: receiverMember, payer: payerMember, data: payload } = claim;
     try {
-      let payerMember = tripMembers.find(
-        m => m.id === payload.payerMemberId || m.id === payload.payerId || m.profile_id === payload.payerId || (m as any).user_id === payload.payerId
-      );
-      if (!payerMember && otherMember) payerMember = otherMember;
-      if (!payerMember) payerMember = tripMembers[0];
-
-      let receiverMember = tripMembers.find(
-        m => m.id === payload.receiverMemberId || m.id === payload.receiverId || m.profile_id === payload.receiverId || (m as any).user_id === payload.receiverId
-      );
-      if (!receiverMember && myMember) receiverMember = myMember;
-      if (!receiverMember) receiverMember = tripMembers[1] || tripMembers[0];
-
-      const payerName = payload.payerName || payerMember?.display_name || 'Member';
-      const receiverName = payload.receiverName || receiverMember?.display_name || 'Member';
-
-      const mode = (payload.paymentMode || 'cash') as PaymentMode;
-      const targetTripId = payload.tripId || tripId;
+      const payerName = payerMember.display_name;
+      const receiverName = receiverMember.display_name;
+      const mode: PaymentMode = payload.paymentMode === 'upi' ? 'upi' : 'cash';
+      const targetTripId = tripId;
+      const proof = payload.mediaUrl || payload.screenshotUrl;
       const targetDesc = `${mode === 'cash' ? '💵 Cash' : '📱 UPI'} Settlement: ${payerName} paid ${receiverName}`;
       const settlementExpenseId = generateUUID();
 
       // 1. Record settlement expense which mathematically offsets and deducts from debt/amount to receive!
-      await addExpense({
+      const saved = await addExpense({
         expenseId: settlementExpenseId,
         tripId: targetTripId,
         amountPaise,
@@ -2443,21 +2326,23 @@ export default function ChatView({
         splitType: 'exact',
         participantMemberIds: [receiverMember.id],
         customSplits: [{ memberId: receiverMember.id, shareAmount: amountPaise }],
-        attachmentUrl: payload.mediaUrl || payload.screenshotUrl || item.media_url,
+        attachmentUrl: typeof proof === 'string' ? proof : item.media_url,
         userId: currentUserId,
       });
+      if (!saved) throw new Error('Settlement could not be saved. Check the participants and amount.');
 
       // 2. Also insert into public.settlement_payments table in Supabase
       if (isSupabaseConfigured && isValidUUID(targetTripId)) {
         try {
           const client = supabase;
           const { error: settlementError } = await client.from('settlement_payments').insert({
+            id: settlementExpenseId,
             trip_id: targetTripId,
             from_member: payerMember.id,
             to_member: receiverMember.id,
             amount: amountPaise,
             method: mode,
-            note: payload.note || (mode === 'cash' ? 'Settled in cash' : 'Paid via UPI'),
+            note: typeof payload.note === 'string' ? payload.note : (mode === 'cash' ? 'Settled in cash' : 'Paid via UPI'),
             paid_at: new Date().toISOString(),
           });
           if (settlementError) {
@@ -2478,17 +2363,6 @@ export default function ChatView({
         acceptedAt: new Date().toISOString(),
       };
       await editTripMessage(tripId, item.id, JSON.stringify(updatedPayload));
-
-      // Also update matching claim in linked 1-on-1 / group chats if claimId present
-      if (payload.claimId) {
-        const storeMessages = useTripStore.getState().messages;
-        const matchingMsgs = storeMessages.filter(
-          m => m.id !== item.id && (m.content?.includes(payload.claimId) || (m.payload as any)?.claimId === payload.claimId)
-        );
-        for (const mm of matchingMsgs) {
-          await editTripMessage(mm.trip_id, mm.id, JSON.stringify(updatedPayload)).catch(() => {});
-        }
-      }
 
       const amtStr = formatCurrencyAmount(amountPaise, userCurrency);
       await sendMessage(
@@ -2517,20 +2391,15 @@ export default function ChatView({
       useTripStore.getState().fetchTrips(currentUserId);
     } catch (e: any) {
       Alert.alert('Error', e?.message || 'Could not accept payment');
+    } finally {
+      claim.release();
     }
   };
 
   const handleRejectPayment = async (item: TripMessage) => {
-    let payload: any = item.payload;
-    if (!payload && item.content && item.content.startsWith('{')) {
-      try { payload = JSON.parse(item.content); } catch {}
-    }
-    if (!payload && item.message && item.message.startsWith('{')) {
-      try { payload = JSON.parse(item.message); } catch {}
-    }
-    payload = payload || {};
-
-    const amountPaise = Number(payload.amountPaise || payload.amount_paise) || 0;
+    const pending = pendingClaimForReceiver(item, tripId, tripMembers, currentUserId);
+    if (!pending) return;
+    const amountPaise = pending.amountPaise;
     const amtStr = formatCurrencyAmount(amountPaise, userCurrency);
 
     Alert.alert(
@@ -2542,25 +2411,15 @@ export default function ChatView({
           text: 'Reject',
           style: 'destructive',
           onPress: async () => {
+            const claim = reserveClaimResponse(item, useTripStore.getState(), tripId, currentUserId);
+            if (!claim) return;
             try {
               const updatedPayload = {
-                ...payload,
+                ...claim.data,
                 status: 'rejected',
                 rejectedAt: new Date().toISOString(),
               };
               await editTripMessage(tripId, item.id, JSON.stringify(updatedPayload));
-
-              // Also update matching claim in linked 1-on-1 / group chats if claimId present
-              if (payload.claimId) {
-                const storeMessages = useTripStore.getState().messages;
-                const matchingMsgs = storeMessages.filter(
-                  m => m.id !== item.id && (m.content?.includes(payload.claimId) || (m.payload as any)?.claimId === payload.claimId)
-                );
-                for (const mm of matchingMsgs) {
-                  await editTripMessage(mm.trip_id, mm.id, JSON.stringify(updatedPayload)).catch(() => {});
-                }
-              }
-
               await sendMessage(
                 tripId,
                 currentUserId,
@@ -2583,6 +2442,8 @@ export default function ChatView({
               await loadTripDetails(tripId);
             } catch (e: any) {
               Alert.alert('Error', e?.message || 'Could not reject payment');
+            } finally {
+              claim.release();
             }
           },
         },
@@ -2602,13 +2463,12 @@ export default function ChatView({
 
     const amountPaise = Number(pData.amountPaise || pData.amount_paise) || 0;
     const amtStr = formatCurrencyAmount(amountPaise, userCurrency);
-    const isAccepted = pData.status === 'accepted';
-
+    const linked = linkedSettlement(item, tripId, tripExpenses);
     Alert.alert(
-      'Delete Settlement',
-      isAccepted
-        ? `Are you sure you want to delete this accepted settlement of ${amtStr}? The deducted balance will be restored.`
-        : `Are you sure you want to delete this pending settlement of ${amtStr}?`,
+      linked ? 'Delete settlement' : 'Delete payment message',
+      linked
+        ? `Delete the settlement of ${formatCurrencyAmount(linked.amount, userCurrency)} and restore the balance?`
+        : `Delete this payment message for ${amtStr}? No linked settlement was found. Balances will stay the same.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -2616,7 +2476,7 @@ export default function ChatView({
           style: 'destructive',
           onPress: async () => {
             try {
-              await deleteTripMessage(tripId, item.id);
+              if (!await deleteTripMessage(tripId, item.id)) throw new Error('Could not delete this payment. Refresh the chat and try again.');
               await loadTripDetails(tripId);
               await useContactsStore.getState().fetchFriendsSummary(currentUserId);
               useTripStore.getState().fetchTrips(currentUserId);
@@ -3113,14 +2973,15 @@ export default function ChatView({
 
           const handleAddSuggestedStopToRoute = async (suggestion: LocationSuggestionData) => {
             try {
-              const updatedStops = await addStopToTripRouteLocal(tripId, {
+              await changeRoute(tripId, {append: {
+                id: 'suggestion_' + item.id,
+                order: 0,
                 name: suggestion.name,
                 address: suggestion.address || null,
                 latitude: suggestion.latitude,
                 longitude: suggestion.longitude,
                 note: suggestion.note || null,
-              });
-              await updateTrip(tripId, { route_stops: updatedStops });
+              }});
               useNotificationStore.getState().addNotification({
                 type: 'message',
                 title: 'Added to Route',
@@ -4196,40 +4057,7 @@ export default function ChatView({
             const receiverName = pData.receiverName || 'Receiver';
             const note = pData.note;
 
-            const isPayer = Boolean(
-              isMine ||
-              (pData.payerId && (
-                pData.payerId === currentUserId ||
-                pData.payerId === user?.id ||
-                (myMember && (myMember.id === pData.payerId || myMember.profile_id === pData.payerId || (myMember as any).user_id === pData.payerId))
-              )) ||
-              (pData.payerPhone && (
-                (myMember?.phone_number && myMember.phone_number.replace(/[^0-9]/g, '').slice(-10) === pData.payerPhone.replace(/[^0-9]/g, '').slice(-10)) ||
-                (currentUserPhone && currentUserPhone.replace(/[^0-9]/g, '').slice(-10) === pData.payerPhone.replace(/[^0-9]/g, '').slice(-10))
-              ))
-            );
-
-            const isReceiver = !isPayer && Boolean(
-              (pData.receiverId && (
-                pData.receiverId === currentUserId ||
-                pData.receiverId === user?.id ||
-                (myMember && (
-                  myMember.id === pData.receiverId ||
-                  myMember.profile_id === pData.receiverId ||
-                  (myMember as any).user_id === pData.receiverId
-                ))
-              )) ||
-              (pData.receiverMemberId && myMember && myMember.id === pData.receiverMemberId) ||
-              (pData.receiverPhone && (
-                (myMember?.phone_number && myMember.phone_number.replace(/[^0-9]/g, '').slice(-10) === pData.receiverPhone.replace(/[^0-9]/g, '').slice(-10)) ||
-                (currentUserPhone && currentUserPhone.replace(/[^0-9]/g, '').slice(-10) === pData.receiverPhone.replace(/[^0-9]/g, '').slice(-10))
-              )) ||
-              (pData.receiverName && (
-                (currentUserName && currentUserName !== 'You' && currentUserName.trim().toLowerCase() === pData.receiverName.trim().toLowerCase()) ||
-                (myMember?.display_name && myMember.display_name !== 'You' && myMember.display_name.trim().toLowerCase() === pData.receiverName.trim().toLowerCase())
-              )) ||
-              (!isGroup && !isMine)
-            );
+            const isReceiver = Boolean(pendingClaimForReceiver(item, tripId, tripMembers, currentUserId));
 
             const isAccepted = status === 'accepted';
             const isRejected = status === 'rejected';
@@ -5218,7 +5046,7 @@ export default function ChatView({
                     onPress={() => {
                       setPayTargetMemberId(m.id);
                       if (debtPaise > 0) {
-                        setPayAmountText((debtPaise / 100).toString());
+                        setPayAmountText(amountInput(debtPaise));
                       }
                     }}
                     style={[
@@ -5278,7 +5106,7 @@ export default function ChatView({
                           adjustsFontSizeToFit={true}
                           minimumFontScale={0.72}
                         >
-                          Owe ₹{(debtPaise / 100).toFixed(0)}
+                          Owe {formatCurrencyAmount(debtPaise, userCurrency)}
                         </Text>
                       </View>
                     ) : (
@@ -5380,12 +5208,12 @@ export default function ChatView({
               { backgroundColor: isDark ? '#1E293B' : '#F8FAFC', borderColor: colors.border },
             ]}
           >
-            <Text style={[styles.payCurrencySymbol, { color: colors.primary }]}>₹</Text>
+            <Text style={[styles.payCurrencySymbol, { color: colors.primary }]}>{getCurrencyInfo(userCurrency).symbol}</Text>
             <TextInput
               style={[styles.payAmountTextInput, { color: colors.text }]}
               placeholder="0.00"
               placeholderTextColor={colors.textMuted}
-              keyboardType="numeric"
+              keyboardType="decimal-pad"
               value={payAmountText}
               onChangeText={setPayAmountText}
             />
@@ -5401,20 +5229,20 @@ export default function ChatView({
             {activeTargetDebtPaise > 0 && (
               <TouchableOpacity
                 style={[styles.quickChip, { backgroundColor: colors.primaryLight }]}
-                onPress={() => setPayAmountText((activeTargetDebtPaise / 100).toString())}
+                onPress={() => setPayAmountText(amountInput(activeTargetDebtPaise))}
               >
-                <Text style={[styles.quickChipText, { color: colors.primary }]}>
-                  Full Debt: ₹{(activeTargetDebtPaise / 100).toFixed(0)}
+                <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.primary }]}>
+                  Full debt {formatCurrencyAmount(activeTargetDebtPaise, userCurrency)}
                 </Text>
               </TouchableOpacity>
             )}
             {activeTargetDebtPaise > 1000 && (
               <TouchableOpacity
                 style={[styles.quickChip, { backgroundColor: isDark ? '#334155' : '#F1F5F9' }]}
-                onPress={() => setPayAmountText((activeTargetDebtPaise / 200).toFixed(0))}
+                onPress={() => setPayAmountText(amountInput(Math.ceil(activeTargetDebtPaise / 2)))}
               >
-                <Text style={[styles.quickChipText, { color: colors.text }]}>
-                  Half: ₹{(activeTargetDebtPaise / 200).toFixed(0)}
+                <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>
+                  Half {formatCurrencyAmount(Math.ceil(activeTargetDebtPaise / 2), userCurrency)}
                 </Text>
               </TouchableOpacity>
             )}
@@ -5424,7 +5252,7 @@ export default function ChatView({
                 style={[styles.quickChip, { backgroundColor: isDark ? '#334155' : '#F1F5F9' }]}
                 onPress={() => setPayAmountText(val)}
               >
-                <Text style={[styles.quickChipText, { color: colors.text }]}>₹{val}</Text>
+                <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>{formatCurrencyAmount(Number(val) * 100, userCurrency)}</Text>
               </TouchableOpacity>
             ))}
           </View>
@@ -5594,12 +5422,12 @@ export default function ChatView({
             <View style={styles.payInputGroup}>
               <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount to Receive (₹)</Text>
               <View style={[styles.payAmountInputWrapper, { backgroundColor: isDark ? '#1E293B' : '#F8FAFC', borderColor: colors.border }]}>
-                <Text style={[styles.payCurrencySymbol, { color: colors.primary }]}>₹</Text>
+                <Text style={[styles.payCurrencySymbol, { color: colors.primary }]}>{getCurrencyInfo(userCurrency).symbol}</Text>
                 <TextInput
                   style={[styles.payAmountTextInput, { color: colors.text }]}
                   placeholder="0.00"
                   placeholderTextColor={colors.textMuted}
-                  keyboardType="numeric"
+                  keyboardType="decimal-pad"
                   value={requestAmountText}
                   onChangeText={setRequestAmountText}
                 />
@@ -5610,10 +5438,10 @@ export default function ChatView({
                 {effectiveFriendNetPaise > 0 && (
                   <TouchableOpacity
                     style={[styles.quickChip, { backgroundColor: colors.primaryLight }]}
-                    onPress={() => setRequestAmountText((effectiveFriendNetPaise / 100).toString())}
+                    onPress={() => setRequestAmountText(amountInput(effectiveFriendNetPaise))}
                   >
-                    <Text style={[styles.quickChipText, { color: colors.primary }]}>
-                      Total Owed: ₹{(effectiveFriendNetPaise / 100).toFixed(0)}
+                    <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.primary }]}>
+                      Total owed {formatCurrencyAmount(effectiveFriendNetPaise, userCurrency)}
                     </Text>
                   </TouchableOpacity>
                 )}
@@ -5621,13 +5449,13 @@ export default function ChatView({
                   style={[styles.quickChip, { backgroundColor: isDark ? '#334155' : '#F1F5F9' }]}
                   onPress={() => setRequestAmountText('200')}
                 >
-                  <Text style={[styles.quickChipText, { color: colors.text }]}>₹200</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>₹200</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
                   style={[styles.quickChip, { backgroundColor: isDark ? '#334155' : '#F1F5F9' }]}
                   onPress={() => setRequestAmountText('500')}
                 >
-                  <Text style={[styles.quickChipText, { color: colors.text }]}>₹500</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>₹500</Text>
                 </TouchableOpacity>
               </View>
             </View>

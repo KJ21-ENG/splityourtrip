@@ -2,7 +2,7 @@ import { ledgerKind, confirmedViewer } from './tripIdentity';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { AppStorage } from '../lib/storage';
 import { calculateSettlement } from './settle';
-import { FriendContact, normalizePhone, normalizeNameForMatch, getContactNameByPhone, getEffectiveContactName, isGenericPlaceholder, isSelfContact } from '../features/contacts/useContactsStore';
+import { FriendContact, normalizePhone, getContactNameByPhone, getEffectiveContactName, isGenericPlaceholder, isSelfContact } from '../features/contacts/useContactsStore';
 import { Trip, TripMember, Expense, ExpenseSplit } from '../types/database';
 import { computeBalances, normalizeExpensesForTrip, parseMessagePayload, deletedTripIdsSet } from '../features/trips/useTripStore';
 import { getBilateralBlockedSet, parseTripBlockMeta } from './blockService';
@@ -316,7 +316,7 @@ interface FriendMapEntry {
         if (otherMember.id === myMember.id || otherMember.status === 'declined') continue;
         if (isSelfContact({
           id: otherMember.id,
-          profileId: otherMember.profile_id,
+          profileId: otherMember.profile_id || otherMember.user_id,
           phoneNumber: otherMember.phone_number,
           name: otherMember.display_name,
         }, { id: userId, name: myUserName, phone: myUserPhone })) {
@@ -328,12 +328,9 @@ interface FriendMapEntry {
         const friendPhone = prof?.phone_number || otherMember.phone_number || undefined;
         const normPhone = normalizePhone(otherMember.phone_number);
         const resolvedPhone = normalizePhone(friendPhone) || normPhone;
-        // A shared or recycled number must not combine two registered profiles.
-        const friendKey = linkedProfile ? 'profile:' + linkedProfile :
-          resolvedPhone ? 'guest:' + resolvedPhone : 'member:' + otherMember.id;
-
-        const isOtherMemberMe = myUserName && otherMember.display_name && normalizeNameForMatch(otherMember.display_name) === normalizeNameForMatch(myUserName);
-        const safeDisplayName = (!isOtherMemberMe && otherMember.display_name && otherMember.display_name !== 'You') ? otherMember.display_name : null;
+        // Phone numbers and labels are not durable guest identities.
+        const friendKey = linkedProfile ? 'profile:' + linkedProfile : 'member:' + otherMember.id;
+        const safeDisplayName = otherMember.display_name !== 'You' ? otherMember.display_name : null;
 
         const resolvedFriendName = getEffectiveContactName({
           phoneNumber: friendPhone,
@@ -367,7 +364,7 @@ interface FriendMapEntry {
         const matchedContactName = getContactNameByPhone(friendPhone || entry.phoneNumber || entry.cleanPhone);
         if (matchedContactName) {
           entry.name = matchedContactName;
-        } else if (!entry.name || isGenericPlaceholder(entry.name) || (myUserName && normalizeNameForMatch(entry.name) === normalizeNameForMatch(myUserName))) {
+        } else if (!entry.name || isGenericPlaceholder(entry.name)) {
           entry.name = resolvedFriendName;
         }
         if (friendPhone && !entry.phoneNumber) {
@@ -442,16 +439,12 @@ interface FriendMapEntry {
       }
 
       const prof = f.profileId ? profilesMap.get(f.profileId) : null;
-      // If f.name was accidentally set to the current user's name, strip it so profileName wins!
-      const isMyName = isSelfContact({ name: f.name }, { id: userId, name: myUserName, phone: myUserPhone });
-      const safeContactName = isMyName ? null : f.name;
-
       const finalResolvedName = getEffectiveContactName({
         phoneNumber: f.phoneNumber || f.cleanPhone,
-        contactName: safeContactName,
-        displayName: safeContactName,
+        contactName: f.name,
+        displayName: f.name,
         profileName: prof?.full_name || (prof as any)?.name,
-        fallback: prof?.full_name || (prof as any)?.name || safeContactName || 'Friend',
+        fallback: prof?.full_name || (prof as any)?.name || f.name || 'Friend',
         currentUserName: myUserName,
       });
 

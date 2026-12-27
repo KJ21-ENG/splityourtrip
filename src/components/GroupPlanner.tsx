@@ -1,3 +1,4 @@
+import {postedPollId} from '../features/trips/groupPollUtils';
 import React, { useCallback, useRef, useState } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { Keyboard, Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
@@ -78,6 +79,8 @@ export default function GroupPlanner({
       setBusy(true);
       setError('');
       try {
+        const previous = pollLocation && (action === 'ask' || action === 'post_choice')
+          ? await request('list', {}) : undefined;
         const data = await request(action, params);
         if (action === 'create' && data.trip) {
           if (tripLocation) {
@@ -106,16 +109,11 @@ export default function GroupPlanner({
           if (action === 'ask' || action === 'post_choice') {
             if (pollLocation) {
               const titleText = String(params.title || '').trim();
-              const matchedPoll =
-                action === 'ask'
-                  ? (data.polls || []).find(p => p.question === titleText)
-                  : (data.choices || []).find(ch => ch.question === titleText);
-              if (matchedPoll?.id) {
-                await savePollLocationMeta(matchedPoll.id, pollLocation);
-              }
-              if (titleText) {
-                await savePollLocationMeta(`${id}:q:${titleText.toLowerCase()}`, pollLocation);
-              }
+              const posted = action === 'ask'
+                ? postedPollId(data.polls || [], titleText, previous?.polls)
+                : postedPollId(data.choices || [], titleText, previous?.choices);
+              if (posted) await savePollLocationMeta(posted, pollLocation);
+              else Alert.alert('Poll posted', 'Could not match a unique poll to save the location.');
             }
             setTripFirst(action === 'ask');
             resetDraft();
@@ -304,7 +302,7 @@ export default function GroupPlanner({
       {/* Optional Map Location Picker for Poll */}
       <View style={{ gap: 8, marginTop: 4 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-          <Text style={{ color: c.textSecondary, fontWeight: '600' }}>Location on Map (Optional)</Text>
+          <Text style={{ color: c.textSecondary, fontWeight: '600' }}>Map location · This device only</Text>
           {pollLocation && (
             <Pressable onPress={() => setPollLocation(null)}>
               <Text style={{ color: c.danger, fontSize: scaleFont(13), fontWeight: '600' }}>Remove</Text>

@@ -1,4 +1,4 @@
-import { searchContacts } from '../services/contactSearch';
+import { contactRows } from '../services/contactSearch';
 import { ledgerKind } from '../services/tripIdentity';
 import React, { useState, useMemo } from 'react';
 import {
@@ -55,7 +55,7 @@ export function ChangeEntityModal({
   const [searchQuery, setSearchQuery] = useState('');
 
   // 1. Filtered Friends
-  const filteredContacts = useMemo(()=>searchContacts(contacts,deviceContacts,searchQuery),[contacts,deviceContacts,searchQuery]);
+  const filteredContacts = useMemo(()=>contactRows(contacts,deviceContacts,searchQuery),[contacts,deviceContacts,searchQuery]);
 
   // 2. Filtered Group Trips
   const filteredTrips = useMemo(() => {
@@ -276,9 +276,9 @@ export function ChangeEntityModal({
                     <Text style={[styles.itemName, { color: colors.text }]} numberOfLines={1}>
                       {item.name}
                     </Text>
-                    {Boolean(item.phoneNumber) && (
+                    {Boolean(item.displayHint || item.phoneNumber) && (
                       <Text style={[styles.itemDetail, { color: colors.textSecondary }]} numberOfLines={1}>
-                        {item.phoneNumber}
+                        {item.displayHint || item.phoneNumber}
                       </Text>
                     )}
                   </View>

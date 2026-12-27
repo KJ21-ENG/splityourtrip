@@ -266,6 +266,7 @@ async function prepareImageDataUrl(
 }
 
 interface CloudAttemptResult {
+  requiresReview?: boolean;
   text: string;
   confidence: number;
   errored: boolean;
@@ -313,8 +314,8 @@ async function callOcrSpaceEngine(
     const parsedText = receiptPageText(json?.ParsedResults?.[0]);
     if (parsedText && typeof parsedText === 'string' && parsedText.trim().length > 0) {
       const text = parsedText.trim();
-      const confidence = parseUpiReceipt(text).confidence.amount;
-      return { text, confidence, errored: false };
+      const parsed = parseUpiReceipt(text);
+      return { text, confidence: parsed.confidence.amount, requiresReview: !!parsed.amountChoicesPaise, errored: false };
     }
     return { text: '', confidence: -1, errored: Boolean(json?.IsErroredOnProcessing) };
   } catch (err: any) {
@@ -358,13 +359,13 @@ async function raceCloudEngines(
       settledCount += 1;
       if (res.errored) errorCount += 1;
 
-      if (res.text && (!bestText || res.confidence > bestConfidence)) {
+      if (res.text && (res.requiresReview || !bestText || res.confidence > bestConfidence)) {
         bestText = res.text;
         bestConfidence = res.confidence;
       }
 
-      // Immediately accept and abort the slower engine once we have a high-confidence match
-      if (res.text && res.confidence >= HIGH_CONFIDENCE_THRESHOLD) {
+      // Preserve an unresolved reading instead of letting a second guess replace it.
+      if (res.text && (res.requiresReview || res.confidence >= HIGH_CONFIDENCE_THRESHOLD)) {
         try {
           otherCtrl.abort();
         } catch {}
@@ -411,8 +412,9 @@ async function recognizeTextInternal(
       if (text && text.trim().length > 0) {
         const trimmedText = text.trim();
         bestText = trimmedText;
-        bestAmountConfidence = parseUpiReceipt(trimmedText).confidence.amount;
-        if (bestAmountConfidence >= HIGH_CONFIDENCE_THRESHOLD) {
+        const parsed = parseUpiReceipt(trimmedText);
+        bestAmountConfidence = parsed.confidence.amount;
+        if (parsed.amountChoicesPaise || bestAmountConfidence >= HIGH_CONFIDENCE_THRESHOLD) {
           setCachedText(imageUri, trimmedText);
           return { text: trimmedText };
         }
@@ -504,13 +506,13 @@ export async function extractPaymentFromScreenshot(
     parsed.confidence.amount >= HIGH_CONFIDENCE_THRESHOLD &&
     !parsed.rupeeOcrMisreadDetected;
 
-  if (hasConfidentAmount || Date.now() < visionUnavailableUntil) {
+  if (parsed.amountChoicesPaise || hasConfidentAmount || Date.now() < visionUnavailableUntil) {
     const fastResult: OcrResult = { rawText: combined, parsed, imageUri };
     setCachedResult(cacheKey, fastResult);
     return fastResult;
   }
 
-  // Groq vision fallback ONLY when OCR missed the amount or had low confidence / glyph ambiguity.
+  // Vision can fill missing data, but must never choose between unresolved amounts.
   try {
     const imageDataUrl = base64Data || (await prepareImageDataUrl(imageUri, 1280, 0.75));
     if (imageDataUrl) {

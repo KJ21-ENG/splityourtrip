@@ -271,3 +271,11 @@ test('planToChatPolls preserves closed state on both attendance and choice polls
   expect(polls[0].closed).toBe(true);
   expect(polls[1].closed).toBe(true);
 });
+
+import {postedPollId} from '../src/features/trips/groupPollUtils';
+test('same question never binds a location to an older poll or an ambiguous result',()=>{
+  const old={id:'old',question:'Lunch?'}, created={...old,id:'new'};
+  expect(postedPollId([old,created],'Lunch?',[old])).toBe('new');
+  expect(postedPollId([old,created],'Lunch?')).toBeUndefined();
+  expect(postedPollId([old],'Lunch?',[old])).toBeUndefined();
+});

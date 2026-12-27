@@ -1,6 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {accountEpoch,accountId,onAccountChange,storageKey} from './accountScope';
 
+// A move must never mistake a memory fallback for a durable write.
+type StorageOptions = { durable?: boolean };
 const memory=new Map<string,string>();
 onAccountChange(()=>memory.clear());
 
@@ -26,12 +28,13 @@ function legacyValue(key:string,raw:string|null,uid:string):string|null {
   return null;
 }
 export const AppStorage={
-  async getItem(key:string):Promise<string|null>{
+  async getItem(key:string, options?:StorageOptions):Promise<string|null>{
     const epoch=accountEpoch(),uid=accountId(),k=storageKey(key);
     if(!k)return null;
     try{
       let value=await AsyncStorage.getItem(k);
       if(epoch!==accountEpoch())return null;
+      if(options?.durable)return value;
       if(value===null&&uid&&key!==k&&(key.endsWith('_'+uid)||key.startsWith('@splityourtrip_local_details_')||key==='@splityourtrip_chat_outbox_queue_v1')){
         if(await AsyncStorage.getItem(k+'/imported')||epoch!==accountEpoch())return null;
         const legacy=await AsyncStorage.getItem(key);
@@ -43,10 +46,21 @@ export const AppStorage={
       if(epoch!==accountEpoch())return null;
       if(value!==null)memory.set(k,value);
       return value??memory.get(k)??null;
-    } catch {return epoch===accountEpoch()?memory.get(k)??null:null}
+    } catch (error) {
+      if(options?.durable) throw error;
+      return epoch===accountEpoch()?memory.get(k)??null:null;
+    }
   },
-  async setItem(key:string,value:string){
+  async setItem(key:string,value:string, options?:StorageOptions){
     const k=storageKey(key);
+    if(options?.durable){
+      if(!k)throw Error('No active storage account');
+      const epoch=accountEpoch();
+      await AsyncStorage.setItem(k,value);
+      if(epoch!==accountEpoch())throw Error('Storage account changed');
+      memory.set(k,value);
+      return;
+    }
     if(!k)return;
     memory.set(k,value);
     try{await AsyncStorage.setItem(k,value)}catch{}

@@ -1,3 +1,4 @@
+import { labelContactRows } from '../../src/services/contactSearch';
 import PrivateImage from '../../src/components/PrivateImage';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
@@ -18,7 +19,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../src/theme/useThemeStore';
 import { useAuthStore } from '../../src/features/auth/useAuthStore';
 import { useTripStore } from '../../src/features/trips/useTripStore';
-import { useContactsStore, FriendContact, getEffectiveContactName, normalizeNameForMatch, normalizePhone, isSelfContact } from '../../src/features/contacts/useContactsStore';
+import { useContactsStore, FriendContact, getEffectiveContactName, isSelfContact } from '../../src/features/contacts/useContactsStore';
 import { formatCurrencyAmount, getUserCurrencyPreference } from '../../src/services/currency';
 import { scaleFont, moderateScale, isSmallDevice } from '../../src/theme/responsive';
 import { AppStorage } from '../../src/lib/storage';
@@ -207,7 +208,7 @@ const FriendRowItem = React.memo(function FriendRowItem({
             ]}
             numberOfLines={1}
           >
-            {item.phoneNumber || 'Tap to split & chat'}
+            {item.displayHint || item.phoneNumber || 'Tap to split & chat'}
           </Text>
         </View>
 
@@ -402,22 +403,19 @@ export default function FriendsScreen() {
   // Friends list with unseen messages first, then highest pending amounts, then settled
   const activeFriends = useMemo(() => {
     const seenIds = new Set<string>();
-    const seenNames = new Set<string>();
     const unseenList: FriendContact[] = [];
     const pendingList: FriendContact[] = [];
     const otherList: FriendContact[] = [];
 
     const currentUserId = user?.id;
-    const normUserPhone = currentUserPhone ? normalizePhone(currentUserPhone) : '';
 
     for (const c of contacts) {
       // Strictly prevent user from ever seeing themself as a friend
       if (isSelfContact(c, { id: currentUserId, name: currentUserName, phone: currentUserPhone })) continue;
 
-      const cleanName = c.name.trim().toLowerCase();
-      if (seenIds.has(c.id) || seenNames.has(cleanName)) continue;
-      seenIds.add(c.id);
-      seenNames.add(cleanName);
+      const id = c.profileId || c.id;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
 
       const toGet = c.owedToYouPaise || 0;
       const toGive = c.youOwePaise || 0;
@@ -448,7 +446,7 @@ export default function FriendsScreen() {
       return bAmt - aAmt;
     });
 
-    return [...unseenList, ...pendingList, ...otherList];
+    return labelContactRows([...unseenList, ...pendingList, ...otherList]);
   }, [contacts, user?.id, currentUserPhone, currentUserName]);
 
   // Aggregate totals calculated accurately from entire database via dedicated API
@@ -496,24 +494,6 @@ export default function FriendsScreen() {
   }, [hasMore, loadingMore]);
 
   const handleOpenFriendChat = useCallback(async (friend: FriendContact) => {
-    const directTripId = friend.defaultTripId || (friend as any).tripId;
-
-    // Immediately mark unseen count as 0 for this contact so the badge clears instantaneously
-    useContactsStore.setState(s => ({
-      contacts: s.contacts.map(c =>
-        c.id === friend.id || (directTripId && (c.defaultTripId === directTripId || (c as any).trips?.some((t: any) => t.id === directTripId)))
-          ? { ...c, unseenMessagesCount: 0 }
-          : c
-      ),
-    }));
-
-    if (directTripId) {
-      AppStorage.setItem(`@splityourtrip_last_read_${directTripId}`, String(Date.now())).catch(() => {});
-      // Direct instant navigation, matching the exact speed of Trips screen! 0ms latency!
-      router.push(`/trip/${directTripId}`);
-      return;
-    }
-
     if (navLockRef.current || openingFriendId) return;
     navLockRef.current = true;
     setOpeningFriendId(friend.id);
@@ -521,6 +501,9 @@ export default function FriendsScreen() {
     try {
       const targetTrip = await findOrCreateFriendSplitTrip(friend);
       if (targetTrip) {
+        useContactsStore.setState(s => ({
+          contacts: s.contacts.map(c => c.id === friend.id ? { ...c, unseenMessagesCount: 0 } : c),
+        }));
         AppStorage.setItem(`@splityourtrip_last_read_${targetTrip.id}`, String(Date.now())).catch(() => {});
         router.push(`/trip/${targetTrip.id}`);
       }

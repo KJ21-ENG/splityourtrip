@@ -1,5 +1,11 @@
+import {
+  canResumeMoveSplits, cloudSourceMatches, durable, expenseVersion, matchesMovedExpense,
+  moveKey, removeMovedSource, saveMove, type ExpenseMove,
+} from '../../services/expenseMove';
+import { linkedSettlement, referencesExpense, messageData, uploadedPaymentProof } from '../../services/settlementLink';
+import {resolveRoute, syncRoute, type RouteBackend, type RouteChange} from '../../services/routeSync';
 import {cloudAttachment} from '../../services/mediaPath';
-import {accountEpoch,onAccountChange} from '../../lib/accountScope';
+import {accountEpoch,accountId,onAccountChange} from '../../lib/accountScope';
 import { create } from 'zustand';
 import { AppStorage } from '../../lib/storage';
 import { supabase, isSupabaseConfigured } from '../../lib/supabase';
@@ -29,6 +35,7 @@ import { uploadTripCoverImage, persistLocalAttachment, uploadExpenseAttachment }
 import { chatOutbox } from '../../services/chatOutboxService';
 import { sendPushNotificationToMembers } from '../../services/pushNotificationService';
 
+import { contactPhone, includesContact } from '../../services/contactSearch';
 import { ledgerKind, confirmedViewer, findMyMember, normalizePhone } from '../../services/tripIdentity';
 export { findMyMember, normalizePhone };
 
@@ -40,6 +47,8 @@ export function generateUUID(): string {
     return v.toString(16);
   });
 }
+
+const linkingGuests = new Set<string>();
 
 // Helper to validate whether a string is a valid UUID
 export function isValidUUID(str?: string | null): boolean {
@@ -215,6 +224,39 @@ export function subscribeGlobalTripsRealtime(): () => void {
   };
 }
 
+interface AddExpenseInput {
+  tripId: string;
+  paidByMemberId: string;
+  amountPaise: number;
+  description: string;
+  notes?: string | null;
+  paidTo?: string | null;
+  category?: string;
+  paymentMode: PaymentMode;
+  splitType: SplitType;
+  participantMemberIds: string[];
+  customSplits?: Array<{ memberId: string; shareAmount: number }>;
+  expenseId?: string;
+  upiTxnId?: string;
+  location?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  attachmentUrl?: string | null;
+  attachmentName?: string | null;
+  attachmentType?: 'image' | 'pdf' | 'doc' | null;
+  userId: string;
+}
+
+interface MoveExpenseParams {
+  fromTripId: string;
+  toTripId: string;
+  expenseId: string;
+  userId?: string;
+  edits?: Omit<AddExpenseInput, 'tripId' | 'userId' | 'expenseId'>;
+}
+
+const movingExpenses = new Map<string, {source: Expense; plan: ExpenseMove} | null>();
+
 interface TripStoreState {
   trips: Trip[];
   activeTrip: Trip | null;
@@ -258,6 +300,7 @@ interface TripStoreState {
     remainingPaise: number;
     percentage: number;
   } | null;
+  changeRoute: (tripId: string, change: RouteChange) => Promise<void>;
   updateTrip: (tripId: string, updates: Partial<Trip>) => Promise<Trip | null>;
   deleteTrip: (tripId: string) => Promise<boolean>;
   loadTripDetails: (tripId: string, forceRefresh?: boolean) => Promise<void>;
@@ -287,28 +330,7 @@ interface TripStoreState {
   ) => Promise<Array<{ id: string; full_name: string; phone_number: string | null; avatar_url: string | null }>>;
   generateInviteCode: (tripId: string, userId: string) => Promise<string | null>;
   joinTripByCode: (code: string, userId: string, userName?: string) => Promise<JoinTripResult>;
-  addExpense: (data: {
-    tripId: string;
-    paidByMemberId: string;
-    amountPaise: number;
-    description: string;
-    notes?: string | null;
-    paidTo?: string | null;
-    category?: string;
-    paymentMode: PaymentMode;
-    splitType: SplitType;
-    participantMemberIds: string[];
-    customSplits?: Array<{ memberId: string; shareAmount: number }>;
-    expenseId?: string;
-    upiTxnId?: string;
-    location?: string | null;
-    latitude?: number | null;
-    longitude?: number | null;
-    attachmentUrl?: string | null;
-    attachmentName?: string | null;
-    attachmentType?: 'image' | 'pdf' | 'doc' | null;
-    userId: string;
-  }) => Promise<boolean>;
+  addExpense: (data: AddExpenseInput, move?: ExpenseMove) => Promise<boolean>;
   updateExpense: (data: {
     tripId: string;
     expenseId: string;
@@ -332,12 +354,7 @@ interface TripStoreState {
     editorName: string;
   }) => Promise<boolean>;
   deleteExpense: (tripId: string, expenseId: string, deleterName?: string) => Promise<boolean>;
-  moveExpenseToTrip: (params: {
-    fromTripId: string;
-    toTripId: string;
-    expenseId: string;
-    userId?: string;
-  }) => Promise<boolean>;
+  moveExpenseToTrip: (params: MoveExpenseParams) => Promise<boolean>;
   reportExpense: (data: {
     tripId: string;
     expenseId: string;
@@ -596,6 +613,7 @@ export function unmatchedExpense(exp: Expense, complete: boolean): Expense | und
 }
 
 async function uploadNewExpense(exp: Expense, members: TripMember[], uid: string) {
+  const epoch = accountEpoch();
   const shares = exp.splits ?? [];
   if (!exp.createToken || exp.created_by !== uid || !isValidUUID(uid) ||
       !isValidUUID(exp.id) || deletedExpenseIdsSet.has(exp.id) || deletedTripIdsSet.has(exp.trip_id) ||
@@ -629,12 +647,12 @@ async function uploadNewExpense(exp: Expense, members: TripMember[], uid: string
       attachment_name: exp.attachment_name, attachment_type: exp.attachment_type,
       location: exp.location, latitude: exp.latitude, longitude: exp.longitude,
     });
-    if (error && error.code !== '23505') return;
+    if (epoch !== accountEpoch() || (error && error.code !== '23505')) return;
     exp.syncState = 'allocations';
   }
   const { data: parent, error } = await supabase.from('expenses')
     .select('merchant_name,amount,created_by').eq('id', exp.id).eq('trip_id', exp.trip_id).maybeSingle();
-  if (error || !parent || parent.created_by !== uid || parent.amount !== exp.amount ||
+  if (epoch !== accountEpoch() || error || !parent || parent.created_by !== uid || parent.amount !== exp.amount ||
       deletedExpenseIdsSet.has(exp.id)) return;
   const meta = JSON.parse(parent.merchant_name || '{}');
   if (meta.create_token !== exp.createToken || !Array.isArray(meta.splits) ||
@@ -1515,6 +1533,61 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     return tripData;
   },
 
+  changeRoute: async (tripId, change) => {
+    const epoch = accountEpoch();
+    const auth = useAuthStore.getState().user;
+    const check = () => {
+      if (epoch !== accountEpoch() || useAuthStore.getState().user?.id !== auth?.id) throw Error('Account changed');
+    };
+    const target = () => get().activeTrip?.id === tripId ? get().activeTrip : get().trips.find(t => t.id === tripId);
+    const trip = target();
+    if (!trip) throw Error('Trip unavailable');
+    const local = await getTripRouteMeta(tripId);
+    check();
+    const backend: RouteBackend | undefined = isSupabaseConfigured && isValidUUID(tripId) && !(trip as any)._pendingSync ? {
+      read: async () => {
+        check();
+        const {data,error} = await supabase.from('trips').select('route_stops,updated_at').eq('id',tripId).single();
+        check();
+        if ((error?.code === '42703' || error?.code === 'PGRST204') && error.message.includes('route_stops')) return undefined;
+        if (error || !data) throw Error('Route unavailable');
+        return data;
+      },
+      write: async (version,stops) => {
+        check();
+        // Compare the server version atomically. Never put coordinates in the filter URL.
+        const updated_at = new Date(Math.max(Date.now(), Date.parse(version)+1)).toISOString();
+        const {data,error} = await supabase.from('trips').update({route_stops:stops,updated_at})
+          .eq('id',tripId).eq('updated_at',version).select('id').maybeSingle();
+        check();
+        if (error) throw error;
+        return !!data;
+      },
+    } : undefined;
+    const stops = await syncRoute(change, target()?.route_stops ?? local?.route_stops ?? [], backend);
+    check();
+    const latest = target();
+    if (!latest) throw Error('Trip unavailable');
+    const updated = {...latest, route_stops:stops};
+    set(state => ({
+      trips: state.trips.map(t => t.id===tripId ? {...t,route_stops:stops} : t),
+      activeTrip: state.activeTrip?.id===tripId ? updated : state.activeTrip,
+    }));
+    await saveTripRouteMeta(tripId,updated);
+    check();
+    await AppStorage.setItem(getUserTripsStorageKey(auth?.id),JSON.stringify(get().trips));
+    const key = `@splityourtrip_local_details_${tripId}`;
+    check();
+    const raw = await AppStorage.getItem(key);
+    check();
+    if (raw && target()?.route_stops===stops) {
+      try {
+        const details = JSON.parse(raw);
+        await AppStorage.setItem(key,JSON.stringify({...details,trip:target()}));
+      } catch { /* A malformed cache cannot undo a confirmed server write. */ }
+    }
+  },
+
   updateTrip: async (tripId: string, updates: Partial<Trip>) => {
     const authUser = useAuthStore.getState().user;
     const currentTrips = get().trips;
@@ -1642,7 +1715,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
               destination_location: updatedTrip.destination_location ?? null,
               destination_latitude: updatedTrip.destination_latitude ?? null,
               destination_longitude: updatedTrip.destination_longitude ?? null,
-              route_stops: updatedTrip.route_stops ?? [],
+              ...(updates.route_stops !== undefined ? {route_stops: updates.route_stops} : {}),
             }
           : updateData;
 
@@ -1914,13 +1987,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
             localRouteMeta?.destination_longitude ??
             localTrip?.destination_longitude ??
             null,
-          route_stops:
-            Array.isArray((tripData as any).route_stops) && (tripData as any).route_stops.length > 0
-              ? (tripData as any).route_stops
-              : localRouteMeta?.route_stops && localRouteMeta.route_stops.length > 0
-              ? localRouteMeta.route_stops
-              : localTrip?.route_stops ?? [],
+          route_stops: resolveRoute(tripData.route_stops,localRouteMeta?.route_stops,localTrip?.route_stops),
         };
+        if (viewerSession !== tripSession) return;
+        if (Array.isArray(tripData.route_stops)) {
+          await saveTripRouteMeta(tripId, {...mergedActiveTrip, route_stops: tripData.route_stops});
+          if (viewerSession !== tripSession) return;
+        }
         set({ activeTrip: mergedActiveTrip });
 
         // Also update the trip in the trips list and re-save to local storage
@@ -2560,10 +2633,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     } catch {}
 
     // Filter out if duplicate already exists
-    const isDuplicate = existingTripMembers.some(
-      m => (finalProfileId && m.profile_id === finalProfileId) ||
-           (finalPhone && m.phone_number && normalizePhone(m.phone_number) === normalizePhone(finalPhone)) ||
-           (m.id === newMember.id)
+    const isDuplicate = existingTripMembers.some(m =>
+      m.id === newMember.id ||
+      (finalProfileId
+        ? m.profile_id === finalProfileId || m.user_id === finalProfileId
+        : finalPhone && m.phone_number && contactPhone(m.phone_number) === contactPhone(finalPhone))
     );
     if (isDuplicate) {
       return null;
@@ -2737,137 +2811,54 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   },
 
   findContactByPhone: async (rawPhone: string) => {
-    if (!rawPhone || !rawPhone.trim()) return null;
-    const cleanDigits = rawPhone.replace(/[^0-9]/g, '');
-    if (cleanDigits.length < 4) return null;
-    const last10 = cleanDigits.length >= 10 ? cleanDigits.slice(-10) : cleanDigits;
+    const number = contactPhone(rawPhone);
+    if (number.length < 10 || number.length > 15) return null;
+    const epoch = accountEpoch();
+    const { user, profile } = useAuthStore.getState();
+    if (!user?.id || (profile?.id && profile.id !== user.id) ||
+        contactPhone(profile?.phone_number) === number) return null;
+    const active = () => epoch === accountEpoch() && useAuthStore.getState().user?.id === user.id;
+    const savedName = getContactNameByPhone(rawPhone);
+    const { useContactsStore } = require('../contacts/useContactsStore') as typeof import('../contacts/useContactsStore');
+    const cached = useContactsStore.getState().contacts.filter(c =>
+      contactPhone(c.phoneNumber || c.cleanPhone) === number && c.profileId !== user.id);
+    const profiles = new Set(cached.map(c => c.profileId).filter(Boolean));
+    if (profiles.size > 1) return null;
 
-    const authState = useAuthStore.getState();
-    const currentUserId = authState.user?.id || authState.profile?.id;
-    const currentUserPhone = normalizePhone(
-      authState.profile?.phone_number || (authState.user as any)?.phone || (authState.user as any)?.user_metadata?.phone_number
-    );
-
-    // CRITICAL: Do not match if the phone number belongs to the active user!
-    if (currentUserPhone && currentUserPhone.length >= 6 && last10 === currentUserPhone.slice(-10)) {
-      return null;
-    }
-
-    // 0. Always check device contact name first
-    const localContactName = getContactNameByPhone(rawPhone);
-
-    // 1. Check Supabase profiles table (registered app users)
+    // The server search supplies candidates only. A suffix, another country's
+    // number or a previous trip membership must not select a registered user.
     if (isSupabaseConfigured) {
       try {
-        let profQuery = supabase
-          .from('profiles')
-          .select('id, full_name, phone_number, avatar_url')
-          .or(`phone_number.ilike.%${last10}%,phone_number.ilike.%${cleanDigits}%`);
-
-        if (currentUserId && isValidUUID(currentUserId)) {
-          profQuery = profQuery.neq('id', currentUserId);
-        }
-
-        const { data: profiles } = await withTimeout(
-          profQuery.limit(1),
-          3000
-        ).catch(() => ({ data: null } as any));
-
-        if (profiles && profiles.length > 0 && profiles[0].id) {
-          const p = profiles[0];
-          if (p.id !== currentUserId) {
-            const bestContactName =
-              localContactName ||
-              getContactNameByPhone(p.phone_number) ||
-              (p.full_name && p.full_name.trim() !== 'Split Your Trip User' ? p.full_name : null) ||
-              'Split Your Trip User';
-
+        const result = await withTimeout(supabase.from('profiles')
+          .select('id,full_name,phone_number,avatar_url', {count:'exact'})
+          .ilike('phone_number', '%' + number.slice(-10) + '%').limit(20), 3000);
+        if (!active()) return null;
+        if (!result.error && result.data) {
+          if (result.count !== result.data.length) return null;
+          const exact = result.data.filter(p => p.id && contactPhone(p.phone_number) === number);
+          if (exact.length > 1) return null;
+          const found = exact[0];
+          if (found) {
+            if (found.id === user.id || (profiles.size && !profiles.has(found.id))) return null;
             return {
-              profileId: p.id,
-              name: bestContactName,
-              phoneNumber: p.phone_number || rawPhone,
-              avatarUrl: p.avatar_url || null,
-              isAppUser: true,
+              profileId: found.id, name: savedName || found.full_name?.trim() || 'Split Your Trip User',
+              phoneNumber: found.phone_number || rawPhone, avatarUrl: found.avatar_url || null, isAppUser: true,
             };
           }
         }
-      } catch (e) {
-        console.warn('findContactByPhone profiles notice:', e);
-      }
-
-      // 2. Check Supabase trip_members table for previously linked members with this number
-      try {
-        let memQuery = supabase
-          .from('trip_members')
-          .select('id, display_name, phone_number, profile_id')
-          .or(`phone_number.ilike.%${last10}%,phone_number.ilike.%${cleanDigits}%`)
-          .not('display_name', 'is', null)
-          .order('created_at', { ascending: false });
-
-        if (currentUserId && isValidUUID(currentUserId)) {
-          memQuery = memQuery.neq('profile_id', currentUserId);
-        }
-
-        const { data: members } = await withTimeout(
-          memQuery.limit(2),
-          3000
-        ).catch(() => ({ data: null } as any));
-
-        const nonSelfMember = (members || []).find(
-          (m: any) => !currentUserId || m.profile_id !== currentUserId
-        );
-
-        if (nonSelfMember && nonSelfMember.display_name && nonSelfMember.display_name.trim() !== 'Member') {
-          const m = nonSelfMember;
-          const bestContactName =
-            localContactName ||
-            getContactNameByPhone(m.phone_number) ||
-            m.display_name.trim();
-
-          return {
-            profileId: m.profile_id || undefined,
-            name: bestContactName,
-            phoneNumber: m.phone_number || rawPhone,
-            isAppUser: Boolean(m.profile_id),
-          };
-        }
-      } catch (e) {
-        console.warn('findContactByPhone trip_members notice:', e);
+      } catch {
+        // A unique contact already saved for this account can be used offline.
       }
     }
-
-    // 3. Fallback: check useContactsStore (cached contacts)
-    try {
-      const { useContactsStore } = require('../contacts/useContactsStore');
-      const contacts = useContactsStore.getState().contacts;
-      const matched = contacts.find((c: any) => {
-        if (!c.phoneNumber) return false;
-        const cDigits = c.phoneNumber.replace(/[^0-9]/g, '');
-        return (
-          cDigits.includes(last10) ||
-          cleanDigits.includes(cDigits.slice(-10))
-        );
-      });
-      if (matched && matched.name) {
-        return {
-          profileId: matched.profileId || undefined,
-          name: localContactName || matched.name,
-          phoneNumber: matched.phoneNumber,
-          avatarUrl: matched.avatarUrl || null,
-          isAppUser: Boolean(matched.profileId || matched.isRegistered),
-        };
-      }
-    } catch {}
-
-    if (localContactName) {
+    if (!active()) return null;
+    if (cached.length === 1) {
+      const c = cached[0];
       return {
-        name: localContactName,
-        phoneNumber: rawPhone,
-        isAppUser: false,
+        profileId: c.profileId, name: savedName || c.name, phoneNumber: c.phoneNumber || rawPhone,
+        avatarUrl: c.avatarUrl || null, isAppUser: !!c.profileId,
       };
     }
-
-    return null;
+    return savedName ? { name: savedName, phoneNumber: rawPhone, isAppUser: false } : null;
   },
 
   searchRegisteredUsers: async (query: string) => {
@@ -3110,7 +3101,10 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     }
   },
 
-  addExpense: async data => {
+  addExpense: async (data, move) => {
+    // Attachment, session and storage reads can outlive sign-out, even if
+    // the same account signs back in while they are still running.
+    const epoch = accountEpoch();
     const {
       tripId,
       paidByMemberId,
@@ -3141,6 +3135,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       const raw = await AppStorage.getItem('@splityourtrip_local_details_' + tripId);
       if (raw) tripScopeMembers = (JSON.parse(raw).members || []).filter((m:TripMember)=>m.trip_id===tripId);
     }
+    if (epoch !== accountEpoch()) return false;
     const payerMember = tripScopeMembers.find(m => m.id === paidByMemberId || m.profile_id === paidByMemberId);
     if (!payerMember || computedSplits.some(s=>!tripScopeMembers.some(m=>m.id===s.memberId))) return false;
     const payerName = payerMember?.display_name || 'Member';
@@ -3151,12 +3146,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
     // Persist local file to documentDirectory so it is never purged by OS cache cleaners
     const permanentAttachmentUri = await persistLocalAttachment(data.attachmentUrl);
+    if (epoch !== accountEpoch()) return false;
     const resolvedAttachmentUrl = permanentAttachmentUri || data.attachmentUrl || null;
     const resolvedAttachmentName = data.attachmentName || (resolvedAttachmentUrl ? 'Receipt Photo' : null);
     const resolvedAttachmentType = data.attachmentType || (resolvedAttachmentUrl ? 'image' : null);
 
     const localExpense: Expense = {
-      syncState: 'pending', createToken: generateUUID(), upi_txn_id: data.upiTxnId || null,
+      syncState: 'pending', createToken: move?.token ?? generateUUID(), upi_txn_id: data.upiTxnId || null,
       id: newExpenseId,
       trip_id: tripId,
       paid_by: payerMember?.id || paidByMemberId,
@@ -3178,8 +3174,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       screenshot_path: resolvedAttachmentUrl,
       attachment_name: resolvedAttachmentName,
       attachment_type: resolvedAttachmentType,
-      splits: computedSplits.map(s => ({
-        id: generateUUID(),
+      splits: computedSplits.map((s, i) => ({
+        id: move?.splits[i].id ?? generateUUID(),
         expense_id: newExpenseId,
         member_id: s.memberId,
         amount: s.shareAmount,
@@ -3193,6 +3189,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     if (isSupabaseConfigured && isValidUUID(tripId)) {
       try {
         const { data: { session } } = await supabase.auth.getSession();
+        if (epoch !== accountEpoch()) return false;
+        if (move?.cloud && session?.user?.id !== move.ownerId) return false;
         const activeUserId =
           session?.user?.id ||
           (userId && isValidUUID(userId) ? userId : null) ||
@@ -3206,6 +3204,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
             .eq('id', tripId)
             .maybeSingle();
 
+          if (epoch !== accountEpoch()) return false;
           if (tripLookupError) throw tripLookupError;
           if (!tripExists) {
             const localTrip = get().trips.find(t => t.id === tripId && (t as any)._pendingSync);
@@ -3224,6 +3223,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
                 created_by: activeUserId,
               }, { onConflict: 'id' });
 
+              if (epoch !== accountEpoch()) return false;
               const authState = useAuthStore.getState();
               const userName = authState.profile?.full_name || authState.profile?.name || (authState.user as any)?.email?.split('@')[0] || 'Member';
               await supabase.from('trip_members').upsert({
@@ -3238,6 +3238,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
             }
           }
 
+          if (epoch !== accountEpoch()) return false;
           await uploadNewExpense(localExpense, tripScopeMembers, activeUserId);
         }
       } catch (e: any) {
@@ -3245,15 +3246,18 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       }
     }
 
+    if (epoch !== accountEpoch()) return false;
+    if (move?.cloud && localExpense.syncState !== 'confirmed') return false;
     // Read existing details for THIS specific tripId so we never mix expenses across different trips
     let storedDetails: any = {};
     try {
-      const raw = await AppStorage.getItem(`@splityourtrip_local_details_${tripId}`);
+      const raw = await AppStorage.getItem(`@splityourtrip_local_details_${tripId}`, move ? durable : undefined);
       if (raw) {
         storedDetails = JSON.parse(raw);
       }
-    } catch {}
+    } catch { if (move) return false; }
 
+    if (epoch !== accountEpoch()) return false;
     const tripMembers: TripMember[] =
       (Array.isArray(storedDetails.members) && storedDetails.members.length > 0
         ? storedDetails.members
@@ -3271,17 +3275,18 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
     const updatedBalances = computeBalances(tripId, tripMembers, updatedExpenses);
 
-    set({
-      members: tripMembers,
-      expenses: updatedExpenses,
-      balances: updatedBalances,
-    });
-
+    const updated = { members: tripMembers, expenses: updatedExpenses, balances: updatedBalances };
+    if (move && (!updatedExpenses[0] || !matchesMovedExpense(move, updatedExpenses[0]))) return false;
+    if (!move) set(updated);
     try {
       storedDetails.members = tripMembers;
       storedDetails.expenses = updatedExpenses;
-      await AppStorage.setItem(`@splityourtrip_local_details_${tripId}`, JSON.stringify(storedDetails));
-    } catch {}
+      if (move) storedDetails.balances = updatedBalances;
+      await AppStorage.setItem(`@splityourtrip_local_details_${tripId}`, JSON.stringify(storedDetails), move ? durable : undefined);
+    } catch { if (move) return false; }
+
+    if (epoch !== accountEpoch()) return false;
+    if (move) set(updated);
 
     const currentTripObj = get().trips.find(t => t.id === tripId) || get().activeTrip;
     if (ledgerKind(currentTripObj) === 'personal') {
@@ -3331,6 +3336,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         const creatorName = authState.profile?.full_name || authState.profile?.name || payerName;
         await get().sendMessage(tripId, creatorId, creatorName, expensePayload);
 
+        if (epoch !== accountEpoch()) return false;
         // --- Push Notification to all other trip members ---
         const senderUserId = authState.user?.id || userId || payerProfileId || '';
         const perPersonPaise = participantMemberIds.length > 0
@@ -3373,17 +3379,19 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       }
     }
 
+    if (epoch !== accountEpoch()) return false;
     // Background upload attachment to Supabase storage if it's a local file
     if (resolvedAttachmentUrl && (resolvedAttachmentUrl.startsWith('file:') || resolvedAttachmentUrl.startsWith('content:'))) {
       uploadExpenseAttachment(tripId, newExpenseId, resolvedAttachmentUrl)
         .then(async (remoteUrl) => {
-          if (remoteUrl && remoteUrl.startsWith('http')) {
+          if (epoch === accountEpoch() && remoteUrl && remoteUrl.startsWith('http')) {
             if (isSupabaseConfigured && isValidUUID(tripId)) {
               await supabase.from('expenses').update({
                 attachment_url: remoteUrl,
                 screenshot_path: remoteUrl,
               }).eq('id', newExpenseId);
             }
+            if (epoch !== accountEpoch()) return;
             const currentExps = get().expenses.map(e =>
               e.id === newExpenseId ? { ...e, attachment_url: remoteUrl, screenshot_path: remoteUrl } : e
             );
@@ -3775,155 +3783,104 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     return true;
   },
 
-  deleteExpense: async (tripId: string, expenseId: string, deleterName?: string) => {
-    if (!get().expenses.some(e=>e.trip_id===tripId && e.id===expenseId)) return false;
-    // 1. Mark in tombstone blacklist immediately so no sync ever resurrects it
-    markExpenseDeleted(expenseId);
-
+  deleteExpense: async (tripId, expenseId) => {
+    const context = movingExpenses.get(expenseId);
+    if (context === null) return false;
+    const movedSource = context?.source;
+    const plan = context?.plan;
+    const epoch = accountEpoch();
+    // A successful destination write replaces the active list. Only a move has
+    // a previously verified source snapshot. Ordinary deletes still require a visible row.
+    const matches = (row: Expense) => row.trip_id === tripId && row.id === expenseId;
     const currentExpenses = get().expenses;
-    const targetExpense = currentExpenses.find(e => e.id === expenseId);
-    const newExpenses = currentExpenses.filter(e => e.id !== expenseId);
+    const visible = currentExpenses.find(matches);
+    const targetExpense = visible ?? movedSource;
+    if (!targetExpense || !matches(targetExpense)) return false;
+    if (movedSource) movingExpenses.set(expenseId, null);
 
-    const isSettlement =
-      targetExpense?.category === 'settlement' ||
-      targetExpense?.description?.toLowerCase().includes('settlement');
-    const targetAmount = targetExpense?.amount;
+    const isSettlement = targetExpense.category === 'settlement';
+    const linkedMessageIds = new Set<string>();
+    const keepMessage = (row: TripMessage) => {
+      if (!referencesExpense(row, tripId, expenseId)) return true;
+      if (isValidUUID(row.id)) linkedMessageIds.add(row.id);
+      return false;
+    };
 
-    // Completely purge any messages referencing this expense, including settlement cards!
-    const currentMessages = get().messages;
-    const purgedMsgIds = new Set<string>();
-
-    const newMessages = currentMessages.filter(m => {
-      if (m.trip_id !== tripId) return true;
-      let isMatch = false;
-      if (m.id === expenseId || m.id === `group_exp_${expenseId}` || m.id === `shared_exp_${expenseId}`) {
-        isMatch = true;
-      } else if (m.expense_id === expenseId || m.expense_data?.id === expenseId) {
-        isMatch = true;
-      } else if (m.message?.includes(expenseId) || m.content?.includes(expenseId)) {
-        isMatch = true;
-      } else if (isSettlement) {
-        let pData: any = m.payload;
-        if (!pData && m.message?.startsWith('{')) {
-          try { pData = JSON.parse(m.message); } catch {}
-        }
-        if (!pData && m.content?.startsWith('{')) {
-          try { pData = JSON.parse(m.content); } catch {}
-        }
-        const isSettleMsg =
-          m.type === 'payment_settlement' ||
-          m.type === 'payment_claim' ||
-          pData?.type === 'payment_settlement' ||
-          pData?.type === 'payment_claim';
-
-        if (isSettleMsg) {
-          if (pData?.expenseId === expenseId || pData?.expense_id === expenseId) {
-            isMatch = true;
-          } else if (targetAmount && (pData?.amountPaise === targetAmount || pData?.amount === targetAmount)) {
-            isMatch = true;
-          }
-        }
-      }
-
-      if (isMatch) {
-        purgedMsgIds.add(m.id);
-        return false;
-      }
-      return true;
-    });
-
-    // Recalculate balances
-    const newBalances = computeBalances(tripId, get().members, newExpenses);
-
-    set({ expenses: newExpenses, messages: newMessages, balances: newBalances });
-
-    // Deletion is confined to the originating ledger.
+    // Only remove the source row and linked cards. Preserve the destination
+    // ledger and its current balances when deleting after a move.
+    const key = '@splityourtrip_local_details_' + tripId;
     try {
-      const allTrips = get().trips.filter(t=>t.id===tripId);
-      for (const t of allTrips) {
-        const raw = await AppStorage.getItem(`@splityourtrip_local_details_${t.id}`);
-        if (raw) {
-          const details = JSON.parse(raw);
-          let changed = false;
-          if (Array.isArray(details.expenses) && details.expenses.some((e: any) => e.id === expenseId)) {
-            details.expenses = details.expenses.filter((e: any) => e.id !== expenseId);
-            changed = true;
-          }
-          if (Array.isArray(details.messages) && details.messages.some((m: any) =>
-            purgedMsgIds.has(m.id) ||
-            m.id === expenseId ||
-            m.id === `group_exp_${expenseId}` ||
-            m.id === `shared_exp_${expenseId}` ||
-            m.expense_id === expenseId ||
-            m.expense_data?.id === expenseId ||
-            m.message?.includes(expenseId) ||
-            m.content?.includes(expenseId)
-          )) {
-            details.messages = details.messages.filter((m: any) =>
-              !purgedMsgIds.has(m.id) &&
-              m.id !== expenseId &&
-              m.id !== `group_exp_${expenseId}` &&
-              m.id !== `shared_exp_${expenseId}` &&
-              m.expense_id !== expenseId &&
-              m.expense_data?.id !== expenseId &&
-              !m.message?.includes(expenseId) &&
-              !m.content?.includes(expenseId)
-            );
-            changed = true;
-          }
-          if (changed) {
-            await AppStorage.setItem(`@splityourtrip_local_details_${t.id}`, JSON.stringify(details));
+      const raw = await AppStorage.getItem(key, plan ? durable : undefined);
+      if (epoch !== accountEpoch() || (plan && !raw)) return false;
+      if (raw) {
+        const details = JSON.parse(raw);
+        if (plan) {
+          const source: Expense | undefined = details.expenses?.find(matches);
+          if (!source || expenseVersion(source) !== plan.sourceVersion || disputeFields(source, {}).is_paused) return false;
+        }
+        if (Array.isArray(details.expenses)) {
+          details.expenses = details.expenses.filter((row: Expense) => !matches(row));
+          if (Array.isArray(details.members)) {
+            details.balances = computeBalances(tripId, details.members, details.expenses);
           }
         }
+        if (Array.isArray(details.messages)) {
+          details.messages = details.messages.filter(keepMessage);
+        }
+        await AppStorage.setItem(key, JSON.stringify(details), plan ? durable : undefined);
+        if (plan) {
+          if (epoch !== accountEpoch()) return false;
+          const check = await AppStorage.getItem(key, durable);
+          const remaining = check && JSON.parse(check).expenses;
+          if (!Array.isArray(remaining) || remaining.some(matches)) return false;
+        }
       }
-    } catch {}
+    } catch {
+      if (movedSource) return false;
+    }
+    if (epoch !== accountEpoch()) return false;
+    await markExpenseDeleted(expenseId);
+    if (epoch !== accountEpoch()) return false;
+    const latest = get();
+    if (latest.expenses.some(matches)) {
+      const remaining = latest.expenses.filter(row => !matches(row));
+      set({ expenses: remaining, balances: computeBalances(tripId, latest.members, remaining) });
+    }
+    set({ messages: latest.messages.filter(keepMessage) });
+    for (const id of linkedMessageIds) {
+      if (chatOutbox.getItem?.(id)?.tripId === tripId) await chatOutbox.remove(id);
+    }
+    if (epoch !== accountEpoch()) return false;
 
     // Cloud delete if configured (offline-first: tombstone + local removal already succeeded)
     if (isSupabaseConfigured && isValidUUID(expenseId)) {
       try {
-        await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
-        const { error: expenseError } = await supabase.from('expenses').delete().eq('id', expenseId);
-        if (expenseError) {
-          console.log('deleteExpense cloud expense notice:', expenseError.message);
+        // A move already removed the verified parent and its cascading shares.
+        if (!plan) {
+          await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
+          const { error: expenseError } = await supabase.from('expenses').delete().eq('trip_id', tripId).eq('id', expenseId);
+          if (expenseError) console.log('deleteExpense cloud expense notice:', expenseError.message);
         }
-        // Note: trip_messages stores expense metadata inside JSON `message`, so query safely
-        try {
-          await supabase.from('trip_messages').delete().eq('id', expenseId);
-        } catch {}
-        try {
-          await supabase.from('trip_messages').delete().eq('trip_id',tripId).ilike('message', `%${expenseId}%`);
-        } catch {}
-        try {
-          await supabase.from('messages').delete().eq('trip_id',tripId).ilike('content', `%${expenseId}%`);
-        } catch {}
+        // Inspect candidate JSON before deletion. A text search alone can
+        // also match an unrelated note or a reference in another card.
+        for (const [table, column] of [['trip_messages', 'message'], ['messages', 'content']] as const) {
+          const ids = new Set(linkedMessageIds);
+          try {
+            const { data } = await supabase.from(table).select('id,' + column)
+              .eq('trip_id', tripId).ilike(column, '%' + expenseId + '%');
+            for (const row of (data ?? []) as unknown as TripMessage[]) {
+              if (isValidUUID(row.id) && referencesExpense(row, tripId, expenseId)) ids.add(row.id);
+            }
+          } catch {}
+          if (ids.size && epoch === accountEpoch()) {
+            await supabase.from(table).delete().eq('trip_id', tripId).in('id', Array.from(ids));
+          }
+        }
 
         if (isSettlement) {
-          if (targetAmount) {
-            await supabase
-              .from('settlement_payments')
-              .delete()
-              .eq('trip_id', tripId)
-              .eq('amount', targetAmount);
-
-            try {
-              const { data: settleMsgs } = await supabase
-                .from('trip_messages')
-                .select('id, message')
-                .eq('trip_id', tripId);
-              if (settleMsgs) {
-                for (const sm of settleMsgs) {
-                  if (sm.message && (sm.message.includes(expenseId) || (sm.message.includes('payment_settlement') && sm.message.includes(String(targetAmount))))) {
-                    await supabase.from('trip_messages').delete().eq('id', sm.id);
-                    await supabase.from('messages').delete().eq('id', sm.id);
-                  }
-                }
-              }
-            } catch {}
-          }
-          for (const msgId of Array.from(purgedMsgIds)) {
-            await supabase.from('trip_messages').delete().eq('id', msgId);
-            await supabase.from('messages').delete().eq('id', msgId);
-          }
+          // New settlement rows share their expense UUID. Legacy records with
+          // unrelated IDs cannot safely be identified by their amount.
+          await supabase.from('settlement_payments').delete().eq('trip_id', tripId).eq('id', expenseId);
         }
       } catch (err: any) {
         console.log('deleteExpense cloud notice:', err?.message);
@@ -3942,102 +3899,128 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     return true;
   },
 
-  moveExpenseToTrip: async (params: {
-    fromTripId: string;
-    toTripId: string;
-    expenseId: string;
-    userId?: string;
-  }): Promise<boolean> => {
-    const { fromTripId, toTripId, expenseId, userId } = params;
-    if (!fromTripId || !toTripId || !expenseId || fromTripId === toTripId) return false;
-
+  moveExpenseToTrip: async ({ fromTripId, toTripId, expenseId, userId, edits }) => {
+    if (!fromTripId || !toTripId || !expenseId || fromTripId === toTripId ||
+        movingExpenses.has(expenseId) || deletedExpenseIdsSet.has(expenseId)) return false;
+    const epoch = accountEpoch();
+    movingExpenses.set(expenseId, null);
     try {
-      // 1. Locate existing expense
-      let existingExpense = get().expenses.find(e => e.id === expenseId);
+      const matches = (row: Expense) => row.id === expenseId && row.trip_id === fromTripId;
+      let existingExpense = get().expenses.find(matches);
       if (!existingExpense) {
-        try {
-          const raw = await AppStorage.getItem(`@splityourtrip_local_details_${fromTripId}`);
-          if (raw) {
-            const details = JSON.parse(raw);
-            existingExpense = (details.expenses || []).find((e: any) => e.id === expenseId);
-          }
-        } catch {}
+        const raw = await AppStorage.getItem('@splityourtrip_local_details_' + fromTripId);
+        if (raw) existingExpense = JSON.parse(raw).expenses?.find(matches);
       }
-      if (!existingExpense) {
-        console.warn('[moveExpenseToTrip] Source expense not found:', expenseId);
-        return false;
-      }
+      if (!existingExpense || existingExpense.category === 'settlement' ||
+          disputeFields(existingExpense, {}).is_paused) return false;
 
-      // 2. Ensure members for toTripId are loaded
       let toTripMembers = get().members.filter(m => m.trip_id === toTripId);
-      if (toTripMembers.length === 0) {
-        try {
-          const raw = await AppStorage.getItem(`@splityourtrip_local_details_${toTripId}`);
-          if (raw) {
-            const details = JSON.parse(raw);
-            if (Array.isArray(details.members) && details.members.length > 0) {
-              toTripMembers = details.members;
-              set(state => ({
-                members: [...state.members.filter(m => m.trip_id !== toTripId), ...toTripMembers],
-              }));
-            }
-          }
-        } catch {}
+      if (!toTripMembers.length) {
+        const raw = await AppStorage.getItem('@splityourtrip_local_details_' + toTripId);
+        if (raw) toTripMembers = (JSON.parse(raw).members || []).filter((m: TripMember) => m.trip_id === toTripId);
       }
-
-      if (toTripMembers.length === 0 && isSupabaseConfigured && isValidUUID(toTripId)) {
-        try {
-          const { data } = await supabase.from('trip_members').select('*').eq('trip_id', toTripId);
-          if (data && data.length > 0) {
-            toTripMembers = data as TripMember[];
-            set(state => ({
-              members: [...state.members.filter(m => m.trip_id !== toTripId), ...toTripMembers],
-            }));
-          }
-        } catch {}
+      if (!toTripMembers.length && isSupabaseConfigured && isValidUUID(toTripId)) {
+        const { data } = await supabase.from('trip_members').select('*').eq('trip_id', toTripId);
+        toTripMembers = (data || []) as TripMember[];
       }
+      const auth = useAuthStore.getState();
+      const currentUserId = auth.user?.id || auth.profile?.id || userId || 'local_user';
+      if (userId && userId !== currentUserId) return false;
+      const me = confirmedViewer(toTripMembers, currentUserId);
+      if (!me || epoch !== accountEpoch() || deletedExpenseIdsSet.has(expenseId)) return false;
+      const participants = toTripMembers.filter(m => m.status !== 'declined').map(m => m.id);
+      if (edits && (!participants.includes(edits.paidByMemberId) ||
+          edits.participantMemberIds.some(id => !participants.includes(id)))) return false;
 
-      // 3. Resolve user identity and active member in toTripId
-      const { useAuthStore } = require('../auth/useAuthStore');
-      const authState = useAuthStore.getState();
-      const currentUserId = userId || authState.user?.id || authState.profile?.id || 'local_user';
-      const currentUserPhone = authState.profile?.phone_number || authState.user?.phone || (authState.user as any)?.user_metadata?.phone_number;
-
-      const myMemberInToTrip = findMyMember(toTripMembers, currentUserId, currentUserPhone) || toTripMembers[0];
-      const paidByMemberId = myMemberInToTrip?.id || (toTripMembers[0]?.id ?? '');
-      const participantMemberIds = toTripMembers.length > 0
-        ? toTripMembers.map(m => m.id)
-        : [paidByMemberId];
-
-      // 4. Add expense to destination trip
-      const addOk = await get().addExpense({
-        tripId: toTripId,
-        paidByMemberId,
-        amountPaise: existingExpense.amount,
-        description: existingExpense.description,
-        notes: existingExpense.notes,
-        paidTo: existingExpense.paid_to,
-        upiTxnId: existingExpense.upi_txn_id || undefined,
-        category: existingExpense.category || 'General',
-        paymentMode: existingExpense.payment_mode || 'upi',
-        splitType: 'equal',
-        participantMemberIds,
-        location: existingExpense.location,
-        latitude: existingExpense.latitude,
-        longitude: existingExpense.longitude,
-        attachmentUrl: existingExpense.attachment_url,
-        attachmentName: existingExpense.attachment_name,
+      // Apply the form's reviewed values in the one destination insert. The
+      // source ID cannot be used to edit the new bill after the move.
+      const values = edits ?? {
+        paidByMemberId: me.id, amountPaise: existingExpense.amount, description: existingExpense.description,
+        notes: existingExpense.notes, paidTo: existingExpense.paid_to,
+        upiTxnId: existingExpense.upi_txn_id || undefined, category: existingExpense.category || 'General',
+        paymentMode: existingExpense.payment_mode || 'upi', splitType: 'equal' as const,
+        participantMemberIds: participants, location: existingExpense.location,
+        latitude: existingExpense.latitude, longitude: existingExpense.longitude,
+        attachmentUrl: existingExpense.attachment_url, attachmentName: existingExpense.attachment_name,
         attachmentType: existingExpense.attachment_type,
-        userId: currentUserId,
-      });
+      };
+      const shares = values.splitType === 'equal'
+        ? splitEqual(values.amountPaise, values.participantMemberIds) : values.customSplits ?? [];
+      if (values.category === 'settlement' || !splitExact(shares, values.amountPaise).valid ||
+          shares.some(s => !participants.includes(s.memberId))) return false;
+      const targetTrip = get().trips.find(t => t.id === toTripId);
+      if (targetTrip?.trip_type === 'trip' && targetTrip.status === 'settled') return false;
+      const active = () => epoch === accountEpoch() && useAuthStore.getState().user?.id === currentUserId &&
+        (!accountId() || accountId() === currentUserId);
+      if (!active()) return false;
 
-      if (!addOk) {
-        console.warn('[moveExpenseToTrip] Failed to add expense to target trip:', toTripId);
-        return false;
+      // Use persisted data for the handoff. Volatile fallback rows can be lost on restart.
+      const sourceKey = '@splityourtrip_local_details_' + fromTripId;
+      const destinationKey = '@splityourtrip_local_details_' + toTripId;
+      const sourceVersion = expenseVersion(existingExpense);
+      const sourceUnchanged = async () => {
+        const raw = await AppStorage.getItem(sourceKey, durable);
+        const source: Expense | undefined = raw ? JSON.parse(raw).expenses?.find(matches) : undefined;
+        return active() && source && expenseVersion(source) === sourceVersion &&
+          !disputeFields(source, {}).is_paused && !deletedExpenseIdsSet.has(expenseId);
+      };
+      if (!await sourceUnchanged()) return false;
+
+      const key = moveKey(expenseId);
+      const saved = await AppStorage.getItem(key, durable);
+      if (!active()) return false;
+      const cloud = isSupabaseConfigured && isValidUUID(toTripId);
+      if (isSupabaseConfigured && isValidUUID(expenseId) && !cloud) return false;
+      const request = JSON.stringify([values.paidByMemberId, values.amountPaise, values.description.trim(),
+        values.category, values.paymentMode, values.splitType, values.notes, values.paidTo, values.upiTxnId,
+        values.location, values.latitude, values.longitude, values.attachmentUrl, values.attachmentName,
+        values.attachmentType, shares.map(s => [s.memberId, s.shareAmount])]);
+      const plan: ExpenseMove = saved ? JSON.parse(saved) : {
+        ownerId: currentUserId, fromTripId, sourceId: expenseId, sourceVersion,
+        toTripId, request, cloud, id: generateUUID(), token: generateUUID(),
+        amount: values.amountPaise, payer: values.paidByMemberId, description: values.description.trim(),
+        splits: shares.map(s => ({ ...s, id: generateUUID() })), stage: 'prepared',
+      };
+      if (plan.ownerId !== currentUserId || plan.fromTripId !== fromTripId || plan.toTripId !== toTripId ||
+          plan.sourceId !== expenseId || plan.sourceVersion !== sourceVersion || plan.request !== request ||
+          plan.cloud !== cloud || !isValidUUID(plan.id) || !isValidUUID(plan.token) ||
+          deletedExpenseIdsSet.has(plan.id) || deletedTripIdsSet.has(toTripId)) return false;
+
+      const readDestination = async (): Promise<Expense | undefined> => {
+        const raw = await AppStorage.getItem(destinationKey, durable);
+        return raw ? JSON.parse(raw).expenses?.find((row: Expense) => row.id === plan.id) : undefined;
+      };
+      let copy = await readDestination();
+      if (!active()) return false;
+      if (!copy || canResumeMoveSplits(plan, copy)) {
+        if (plan.stage !== 'prepared') return false;
+        if (cloud && isValidUUID(expenseId) && !await cloudSourceMatches(plan, existingExpense, epoch)) return false;
+        if (!saved && !await saveMove(plan, epoch)) return false;
+        if (!get().members.some(m => m.trip_id === toTripId)) {
+          set(state => ({ members: [...state.members, ...toTripMembers] }));
+        }
+        const ok = await get().addExpense({
+          ...values, tripId: toTripId, expenseId: plan.id, userId: currentUserId,
+        }, plan);
+        if (!ok || !active()) return false;
+        copy = await readDestination();
       }
-
-      // 5. Delete from source trip
-      await get().deleteExpense(fromTripId, expenseId);
+      if (!active() || !copy || !matchesMovedExpense(plan, copy)) return false;
+      if (plan.stage === 'prepared') {
+        plan.stage = 'saved';
+        if (!await saveMove(plan, epoch)) return false;
+      }
+      if (!await sourceUnchanged()) return false;
+      if (cloud && isValidUUID(expenseId) && plan.stage !== 'sourceRemoved') {
+        if (!await removeMovedSource(plan, existingExpense, epoch)) return false;
+        plan.stage = 'sourceRemoved';
+        if (!await saveMove(plan, epoch)) return false;
+      }
+      if (!active()) return false;
+      movingExpenses.set(expenseId, {source: existingExpense, plan});
+      if (!await get().deleteExpense(fromTripId, expenseId) || !active()) return false;
+      await AppStorage.removeItem(key).catch(() => {});
+      if (!active()) return false;
 
       // 6. Refresh summary and trips
       try {
@@ -4052,6 +4035,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     } catch (err) {
       console.warn('[moveExpenseToTrip] Error moving expense:', err);
       return false;
+    } finally {
+      movingExpenses.delete(expenseId);
     }
   },
 
@@ -4681,7 +4666,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         validSenderId = currentAuthUserId;
       }
 
-      await chatOutbox.enqueue({
+      const queued = await chatOutbox.enqueue({
         id: localMsgId,
         tripId,
         senderId: validSenderId || senderId,
@@ -4704,11 +4689,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         createdAt,
         retryCount: 0,
       });
+      return queued !== false;
     } catch (enqueueErr) {
       console.warn('Failed to enqueue outbox message:', enqueueErr);
+      return false;
     }
-
-    return true;
   },
 
   handleOutboxMessageDelivered: (
@@ -4717,34 +4702,26 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     remoteUrl?: string,
     duration?: number
   ) => {
-    set(state => ({
-      messages: state.messages.map(m =>
-        m.id === messageId
-          ? {
-              ...m,
-              is_sent: true,
-              media_url: remoteUrl || m.media_url,
-              duration: duration || m.duration,
-            }
-          : m
-      ),
-    }));
+    const epoch = accountEpoch();
+    const delivered = (m: TripMessage): TripMessage => {
+      if (m.id !== messageId || (m.trip_id && m.trip_id !== tripId)) return m;
+      const proof = remoteUrl ? uploadedPaymentProof(messageData(m), remoteUrl) : undefined;
+      return {
+        ...m,
+        ...(proof ? { payload: proof, content: JSON.stringify(proof) } : {}),
+        is_sent: true,
+        media_url: remoteUrl || m.media_url,
+        duration: duration || m.duration,
+      };
+    };
+    set(state => ({ messages: state.messages.map(delivered) }));
 
-    AppStorage.getItem(`@splityourtrip_local_details_${tripId}`).then(raw => {
-      if (raw) {
-        const details = JSON.parse(raw);
-        details.messages = (details.messages || []).map((m: any) =>
-          m.id === messageId
-            ? {
-                ...m,
-                is_sent: true,
-                media_url: remoteUrl || m.media_url,
-                duration: duration || m.duration,
-              }
-            : m
-        );
-        AppStorage.setItem(`@splityourtrip_local_details_${tripId}`, JSON.stringify(details)).catch(() => {});
-      }
+    const key = '@splityourtrip_local_details_' + tripId;
+    AppStorage.getItem(key).then(raw => {
+      if (!raw || epoch !== accountEpoch()) return;
+      const details = JSON.parse(raw);
+      details.messages = (details.messages || []).map(delivered);
+      return AppStorage.setItem(key, JSON.stringify(details));
     }).catch(() => {});
   },
 
@@ -4869,7 +4846,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     const nowIso = new Date().toISOString();
 
     let updatedPayload = '';
-    const currentMsg = get().messages.find(m => m.id === messageId);
+    const currentMsg = get().messages.find(m => m.id === messageId && m.trip_id === tripId);
+    if (!currentMsg) return false;
     if (cleanText.startsWith('{') && cleanText.includes('"type":')) {
       try {
         const parsed = JSON.parse(cleanText);
@@ -4908,7 +4886,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     // 1. Instantly update in Zustand
     set(state => ({
       messages: state.messages.map(m =>
-        m.id === messageId
+        m.id === messageId && (!m.trip_id || m.trip_id === tripId)
           ? {
               ...m,
               message: parsedNew.displayText || cleanText,
@@ -4928,7 +4906,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       if (raw) {
         const details = JSON.parse(raw);
         details.messages = (details.messages || []).map((m: any) =>
-          m.id === messageId
+          m.id === messageId && (!m.trip_id || m.trip_id === tripId)
             ? {
                 ...m,
                 message: parsedNew.displayText || cleanText,
@@ -4951,11 +4929,11 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         await client
           .from('trip_messages')
           .update({ message: updatedPayload })
-          .eq('id', messageId);
+          .eq('trip_id', tripId).eq('id', messageId);
         await client
           .from('messages')
           .update({ content: updatedPayload })
-          .eq('id', messageId);
+          .eq('trip_id', tripId).eq('id', messageId);
       } catch (err: any) {
         console.warn('editTripMessage cloud notice:', err?.message);
       }
@@ -4966,288 +4944,151 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   deleteTripMessage: async (tripId: string, messageId: string) => {
     if (!messageId) return false;
 
-    // Check if target message is a settlement card
-    const targetMsg = get().messages.find(m => m.id === messageId);
-    let pData: any = targetMsg?.payload;
-    if (!pData && targetMsg?.message?.startsWith('{')) {
-      try { pData = JSON.parse(targetMsg.message); } catch {}
+    const epoch = accountEpoch();
+    const matches = (row: TripMessage) => row.id === messageId && row.trip_id === tripId;
+    const target = get().messages.find(matches);
+    if (!target) return false;
+    const payment = linkedSettlement(target, tripId, get().expenses);
+    if (payment) {
+      // The expense deletion also removes its linked cards and updates balances.
+      return get().deleteExpense(tripId, payment.id);
     }
-    if (!pData && targetMsg?.content?.startsWith('{')) {
-      try { pData = JSON.parse(targetMsg.content); } catch {}
-    }
-    const isSettlement =
-      targetMsg?.type === 'payment_settlement' ||
-      targetMsg?.type === 'payment_claim' ||
-      pData?.type === 'payment_settlement' ||
-      pData?.type === 'payment_claim';
 
-    const linkedExpenseId = pData?.expenseId || pData?.expense_id || targetMsg?.expense_id;
-    const settlementAmount = Number(pData?.amountPaise || pData?.amount) || 0;
-    const claimId = pData?.claimId;
-
-    // 1. Instantly remove locally
-    set(state => ({
-      messages: state.messages.filter(
-        m => m.id !== messageId && (!claimId || (!m.message?.includes(claimId) && !m.content?.includes(claimId)))
-      ),
-    }));
-
+    // An unlinked or pending card is a message only. A claim ID may be shared
+    // by multiple messages and must never serve as a substring deletion filter.
+    if (chatOutbox.getItem?.(messageId)?.tripId === tripId) await chatOutbox.remove(messageId);
+    if (epoch !== accountEpoch()) return false;
+    set(state => ({ messages: state.messages.filter(row => !matches(row)) }));
+    const key = '@splityourtrip_local_details_' + tripId;
     try {
-      const raw = await AppStorage.getItem(`@splityourtrip_local_details_${tripId}`);
+      const raw = await AppStorage.getItem(key);
+      if (epoch !== accountEpoch()) return false;
       if (raw) {
         const details = JSON.parse(raw);
-        details.messages = (details.messages || []).filter(
-          (m: any) => m.id !== messageId && (!claimId || (!m.message?.includes(claimId) && !m.content?.includes(claimId)))
+        details.messages = (details.messages || []).filter((row: TripMessage) =>
+          row.id !== messageId || (row.trip_id && row.trip_id !== tripId)
         );
-        await AppStorage.setItem(`@splityourtrip_local_details_${tripId}`, JSON.stringify(details));
+        await AppStorage.setItem(key, JSON.stringify(details));
       }
     } catch {}
 
-    // 2. Remove on Supabase
+    if (epoch !== accountEpoch()) return false;
     if (isSupabaseConfigured && isValidUUID(tripId)) {
       try {
-        const client = supabase;
-        await client.from('trip_messages').delete().eq('id', messageId);
-        await client.from('messages').delete().eq('id', messageId);
-        if (claimId) {
-          await client.from('trip_messages').delete().ilike('message', `%${claimId}%`);
-          await client.from('messages').delete().ilike('content', `%${claimId}%`);
+        for (const table of ['trip_messages', 'messages']) {
+          await supabase.from(table).delete().eq('trip_id', tripId).eq('id', messageId);
         }
       } catch (err: any) {
         console.warn('deleteTripMessage cloud notice:', err?.message);
       }
     }
-
-    // 3. If it was a settlement card, also delete the corresponding settlement expense & restore balances!
-    if (isSettlement) {
-      let expenseToDeleteId = linkedExpenseId;
-      if (!expenseToDeleteId && settlementAmount > 0) {
-        const matchExp = get().expenses.find(
-          e =>
-            e.trip_id === tripId &&
-            (e.category === 'settlement' || e.description?.toLowerCase().includes('settlement')) &&
-            e.amount === settlementAmount
-        );
-        if (matchExp) {
-          expenseToDeleteId = matchExp.id;
-        }
-      }
-
-      if (expenseToDeleteId) {
-        await get().deleteExpense(tripId, expenseToDeleteId);
-      } else if (settlementAmount > 0) {
-        if (isSupabaseConfigured && isValidUUID(tripId)) {
-          try {
-            await (supabase)
-              .from('settlement_payments')
-              .delete()
-              .eq('trip_id', tripId)
-              .eq('amount', settlementAmount);
-          } catch {}
-        }
-      }
-
-      // Recompute friend balances
-      try {
-        const { useContactsStore } = require('../contacts/useContactsStore');
-        const { useAuthStore } = require('../auth/useAuthStore');
-        const activeId = useAuthStore.getState().user?.id;
-        useContactsStore.getState().computeFriendBalances(get().trips, activeId).catch(() => {});
-        useContactsStore.getState().fetchFriendsSummary(activeId).catch(() => {});
-      } catch {}
-    }
-
     return true;
   },
 
-  linkGuestWithContact: async ({ tripId, guestMemberId, guestName, contact }) => {
-    const cleanGuestName = guestName.trim().toLowerCase();
-    let newName = contact.name.trim();
-    let newPhone = contact.phoneNumber ? contact.phoneNumber.trim() : null;
-    let newProfileId = contact.profileId || undefined;
-
-    // Database check: query profiles and trip_members to find if this phone has a registered or linked name in DB
-    if (newPhone) {
-      try {
-        const dbContact = await get().findContactByPhone(newPhone);
-        if (dbContact) {
-          if (dbContact.name && dbContact.name.trim()) {
-            newName = dbContact.name.trim();
-          }
-          if (dbContact.profileId) {
-            newProfileId = dbContact.profileId;
-          }
-          if (dbContact.phoneNumber) {
-            newPhone = dbContact.phoneNumber.trim();
-          }
-        }
-      } catch {}
-    }
-
-    // Once linked with a contact/phone, this member is no longer an unlinked guest
-    const isNowGuest = Boolean(!newProfileId && !newPhone);
-
-    const currentTrips = [...get().trips];
-    let tripsChanged = false;
-
-    for (let i = 0; i < currentTrips.length; i++) {
-      const t = currentTrips[i];
-      let details: any = null;
-      try {
-        const raw = await AppStorage.getItem(`@splityourtrip_local_details_${t.id}`);
-        if (raw) details = JSON.parse(raw);
-      } catch {}
-
-      if (!details && t.id === tripId) {
-        details = {
-          members: get().members.filter(m => m.trip_id === t.id),
-          expenses: get().expenses.filter(e => e.trip_id === t.id),
-          messages: get().messages.filter(m => m.trip_id === t.id),
-        };
-      }
-
-      let tripMembers: TripMember[] = Array.isArray(details?.members) ? details.members : [];
-      let memberUpdated = false;
-
-      if (tripId && tripId !== t.id) continue;
-      const isDirectFriendTrip = t.id === tripId && ledgerKind(t) === 'friend_split';
-
-      const updatedMembers = tripMembers.map(m => {
-        const isMatch =
-          (guestMemberId && m.id === guestMemberId) ||
-          (tripId === t.id && !guestMemberId && cleanGuestName && m.display_name.trim().toLowerCase() === cleanGuestName) ||
-          (isDirectFriendTrip && m.role !== 'admin');
-
-        if (isMatch && m.role !== 'admin') {
-          memberUpdated = true;
-          return {
-            ...m,
-            display_name: newName,
-            phone_number: newPhone || m.phone_number || 'Linked Contact',
-            profile_id: newProfileId || m.profile_id,
-            user_id: newProfileId || m.user_id || null,
-            is_guest: isNowGuest,
-          };
-        }
-        return m;
-      });
-
-      if (isDirectFriendTrip) {
-        currentTrips[i] = {
-          ...t,
-          name: `Split with ${newName}`,
-          friend_id: contact.id || t.friend_id,
-        };
-        tripsChanged = true;
-      }
-
-      if (memberUpdated || isDirectFriendTrip) {
-        const rawExps = Array.isArray(details?.expenses) ? details.expenses : [];
-        const updatedExps = normalizeExpensesForTrip(
-          rawExps.map((e: any) =>
-            e.payerName && e.payerName.trim().toLowerCase() === cleanGuestName
-              ? { ...e, payerName: newName }
-              : e
-          ),
-          updatedMembers
-        );
-
-        try {
-          await AppStorage.setItem(
-            `@splityourtrip_local_details_${t.id}`,
-            JSON.stringify({
-              ...(details || {}),
-              members: updatedMembers,
-              expenses: updatedExps,
-              messages: details?.messages || [],
-            })
-          );
-        } catch {}
-
-        if (t.id === tripId || get().activeTrip?.id === t.id) {
-          const newBals = computeBalances(t.id, updatedMembers, updatedExps);
-          set({
-            activeTrip: currentTrips[i],
-            members: updatedMembers,
-            expenses: updatedExps,
-            balances: newBals,
-          });
-        }
-
-        if (isSupabaseConfigured && isValidUUID(t.id)) {
-          (async () => {
-            try {
-              const memberPayload: any = {
-                display_name: newName,
-                phone_number: newPhone,
-                is_guest: Boolean(!newProfileId),
-              };
-              if (newProfileId && isValidUUID(newProfileId)) {
-                memberPayload.profile_id = newProfileId;
-                memberPayload.user_id = newProfileId;
-              }
-
-              const client = supabase;
-              if (guestMemberId && isValidUUID(guestMemberId)) {
-                await withTimeout(
-                  client.from('trip_members').update(memberPayload).eq('id', guestMemberId),
-                  3500
-                ).catch(() => null);
-              } else {
-                await withTimeout(
-                  client.from('trip_members').update(memberPayload).eq('trip_id', t.id).ilike('display_name', cleanGuestName),
-                  3500
-                ).catch(() => null);
-              }
-
-              if (newProfileId && guestMemberId && isValidUUID(guestMemberId)) {
-                await withTimeout(
-                  supabase.from('expense_splits').update({ profile_id: newProfileId }).eq('member_id', guestMemberId),
-                  3500
-                ).catch(() => null);
-              }
-
-              if (isDirectFriendTrip) {
-                await withTimeout(
-                  supabase.from('trips').update({
-                    name: `Split with ${newName}`,
-                    friend_id: newProfileId || contact.id,
-                  }).eq('id', t.id),
-                  3500
-                ).catch(() => null);
-              }
-            } catch (err: any) {
-              console.warn('linkGuestWithContact Supabase sync notice:', err?.message);
-            }
-          })();
-        }
-      }
-    }
-
-    if (tripsChanged) {
-      set({ trips: currentTrips });
-      try {
-        const userTripsKey = getUserTripsStorageKey();
-        await AppStorage.setItem(userTripsKey, JSON.stringify(currentTrips));
-      } catch {}
-    }
-
-    // Also ensure the contact in useContactsStore has updated name/phone & balance
+  linkGuestWithContact: async ({ tripId, guestMemberId, contact }) => {
+    const epoch = accountEpoch();
+    const viewerId = useAuthStore.getState().user?.id;
+    const trip = get().trips.find(t => t.id === tripId);
+    const name = contact.name.trim();
+    const phone = contact.phoneNumber?.trim() || null;
+    // A phone-book selection may label a guest. Only an explicitly selected
+    // profile can change who owns that membership.
+    const profileId = contact.profileId || undefined;
+    if (!viewerId || !trip || !tripId || !guestMemberId || !name ||
+        profileId === viewerId || (profileId && !isValidUUID(profileId))) return false;
+    const active = () => epoch === accountEpoch() && useAuthStore.getState().user?.id === viewerId;
+    const key = `@splityourtrip_local_details_${tripId}`;
+    const lock = epoch + '/' + tripId;
+    if (linkingGuests.has(lock)) return false;
+    linkingGuests.add(lock);
     try {
-      const { useContactsStore } = require('../contacts/useContactsStore');
-      if (newPhone) {
-        useContactsStore.getState().addManualFriend(
-          newName,
-          newPhone,
-          newProfileId,
-          Boolean(newProfileId)
-        );
+      const raw = await AppStorage.getItem(key);
+      if (!active()) return false;
+      let details = raw ? JSON.parse(raw) : {};
+      const live = get().members.filter(m => m.trip_id === tripId);
+      const cached: TripMember[] = Array.isArray(details.members) ? details.members : [];
+      const direct = ledgerKind(trip) === 'friend_split';
+      const eligible = (roster: TripMember[]) => {
+        if (roster.some(m => m.trip_id !== tripId) || (direct && roster.length !== 2)) return false;
+        const viewer = confirmedViewer(roster, viewerId);
+        const targets = roster.filter(m => m.id === guestMemberId);
+        if (!viewer || targets.length !== 1 || viewer.id === guestMemberId) return false;
+        const guest = targets[0];
+        if (guest.profile_id || guest.user_id || guest.is_guest === false || guest.status === 'declined') return false;
+        return !profileId || !roster.some(m => m.profile_id === profileId || m.user_id === profileId);
+      };
+      let roster = cached.length ? cached : live;
+      if (!eligible(roster) || (live.length && !eligible(live))) return false;
+      // For an existing server ledger the old membership must still be unlinked.
+      // An outdated dialog must never reassign someone else's splits.
+      const remote = isSupabaseConfigured && isValidUUID(tripId) && !(trip as Trip & {_pendingSync?: boolean})._pendingSync;
+      if (remote) {
+        if (!isValidUUID(guestMemberId)) return false;
+        const result = await withTimeout(supabase.from('trip_members')
+          .update({ display_name: name, ...(phone ? {phone_number: phone} : {}), is_guest: !profileId,
+            ...(profileId ? {profile_id: profileId, user_id: profileId} : {}) })
+          .eq('trip_id',tripId).eq('id',guestMemberId).eq('is_guest',true).is('profile_id',null).is('user_id',null)
+          .select('id'), 3500);
+        if (!active() || result.error || result.data?.length !== 1 || result.data[0].id !== guestMemberId) return false;
+        // Keep messages and bills that arrived while the server checked the link.
+        const latest = await AppStorage.getItem(key);
+        if (!active()) return false;
+        if (latest !== raw) {
+          if (!latest) return false;
+          details = JSON.parse(latest);
+          if (Array.isArray(details.members)) roster = details.members;
+          if (!eligible(roster)) return false;
+        }
       }
-      const currentUserId = useAuthStore.getState().user?.id;
-      await useContactsStore.getState().computeFriendBalances(currentTrips, currentUserId);
-    } catch {}
+      const updatedMembers = roster.map(m => m.id === guestMemberId ? {
+        ...m, display_name: name, phone_number: phone || m.phone_number || null,
+        profile_id: profileId, user_id: profileId || null, is_guest: !profileId,
+      } : m);
+      // Derive payer labels from the original ledger IDs. Two guests may share a name.
+      const expenses = normalizeExpensesForTrip(
+        Array.isArray(details.expenses) ? details.expenses : get().expenses.filter(e => e.trip_id === tripId),
+        updatedMembers
+      );
+      const balances = computeBalances(tripId, updatedMembers, expenses);
+      const updatedTrip = direct ? {
+        ...trip, name: 'Split with ' + name,
+        friend_id: trip.created_by === viewerId ? profileId || trip.friend_id : trip.friend_id,
+      } : trip;
 
-    return true;
+      await AppStorage.setItem(key,JSON.stringify({
+        ...details, members: updatedMembers, expenses, balances,
+        messages: details.messages ?? get().messages.filter(m => m.trip_id === tripId),
+      }));
+      if (!active()) return false;
+      set(state => ({
+        ...(direct ? { trips: state.trips.map(t => t.id === tripId ? updatedTrip : t) } : {}),
+        ...(state.activeTrip?.id === tripId ? {
+          activeTrip: updatedTrip, members: updatedMembers, expenses, balances,
+        } : {}),
+      }));
+      if (direct) {
+        await AppStorage.setItem(getUserTripsStorageKey(viewerId), JSON.stringify(get().trips));
+        if (!active()) return false;
+      }
+      if (remote && profileId) {
+        await withTimeout(supabase.from('expense_splits').update({profile_id: profileId})
+          .eq('member_id',guestMemberId).is('profile_id',null),3500).catch(() => null);
+        if (!active()) return false;
+      }
+      if (remote && direct) {
+        await withTimeout(supabase.from('trips').update({
+          name: updatedTrip.name, ...(profileId && trip.created_by === viewerId ? {friend_id: profileId} : {}),
+        }).eq('id',tripId),3500).catch(() => null);
+        if (!active()) return false;
+      }
+      const {useContactsStore} = require('../contacts/useContactsStore');
+      await useContactsStore.getState().computeFriendBalances(get().trips,viewerId);
+      return active();
+    } catch {
+      return false;
+    } finally {
+      linkingGuests.delete(lock);
+    }
   },
 
   claimUnlinkedSplits: async (userId: string, rawPhone?: string | null) => {
@@ -5271,223 +5112,87 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     defaultTripId?: string;
   }): Promise<Trip | null> => {
     try {
+      const epoch = accountEpoch();
       const authState = useAuthStore.getState();
-      let currentUserId = authState.user?.id || authState.profile?.id;
-      if (!currentUserId && isSupabaseConfigured) {
-        try {
-          const { data: { session } } = await supabase.auth.getSession();
-          if (session?.user?.id) {
-            currentUserId = session.user.id;
-          }
-        } catch {}
+      const currentUserId = authState.user?.id;
+      if (!currentUserId || (authState.profile?.id && authState.profile.id !== currentUserId)) return null;
+      const active = () => epoch === accountEpoch() && useAuthStore.getState().user?.id === currentUserId;
+      const currentUserName = authState.profile?.full_name || authState.profile?.name || 'You';
+      const rawPhone = friend.phoneNumber?.trim() || null;
+      let profileId = friend.profileId;
+      // A direct guest row already has a member ID. Do not silently claim it
+      // for a different account that has since acquired the same phone.
+      if (!profileId && !friend.defaultTripId && rawPhone && isSupabaseConfigured) {
+        const contact = await get().findContactByPhone(rawPhone);
+        if (!active()) return null;
+        profileId = contact?.profileId;
       }
-      const currentUserName = authState.profile?.full_name || authState.profile?.name || (authState.user as any)?.user_metadata?.full_name || (authState.user as any)?.user_metadata?.name || 'You';
-      const currentUserPhone = normalizePhone(
-        authState.profile?.phone_number || (authState.user as any)?.phone || (authState.user as any)?.user_metadata?.phone_number
-      );
-
-      const rawPhone = friend.phoneNumber ? friend.phoneNumber.trim() : null;
-      const cleanFriendPhone = rawPhone ? normalizePhone(rawPhone) : null;
-
-
-      const isTrip1on1 = (t: Trip) => ledgerKind(t) === 'friend_split';
-
-      const belongsToMe = (t: any): boolean => {
-        if (!currentUserId) return true;
-        return t.created_by === currentUserId || t.friend_id === currentUserId;
+      if (profileId === currentUserId || friend.id === currentUserId) return null;
+      const selected = { ...friend, profileId };
+      const matches = (roster: TripMember[]) => {
+        if (roster.length !== 2) return false;
+        const viewer = confirmedViewer(roster, currentUserId);
+        const peer = viewer && roster.find(m => m.id !== viewer.id);
+        return !!peer && peer.status !== 'declined' && includesContact(peer, selected);
       };
 
-      // 0. If direct defaultTripId is supplied, check local store immediately (0ms instant return if 1-on-1 and belongs to user)
-      if (friend.defaultTripId) {
-        const directTrip = get().trips.find(t => t.id === friend.defaultTripId);
-        if (directTrip && isTrip1on1(directTrip) && belongsToMe(directTrip)) {
-          return directTrip;
-        }
-      }
-
-      // 1. Resolve friend's profile_id if not directly provided (exclude self)
-      let resolvedProfileId = (friend.profileId && isValidUUID(friend.profileId)) ? friend.profileId : null;
-      if (resolvedProfileId && currentUserId && resolvedProfileId === currentUserId) {
-        resolvedProfileId = null;
-      }
-      if (!resolvedProfileId && cleanFriendPhone && isSupabaseConfigured) {
-        try {
-          const dbContact = await get().findContactByPhone(cleanFriendPhone);
-          if (dbContact?.profileId && isValidUUID(dbContact.profileId) && dbContact.profileId !== currentUserId) {
-            resolvedProfileId = dbContact.profileId;
-          }
-        } catch {}
-      }
-
-      // 2. Search local store trips first (STRICTLY 1-on-1 split trips belonging to current user!)
-      const allTrips = get().trips;
-      let matchedTrip: Trip | undefined;
-
-      if (!matchedTrip) {
-        for (const t of allTrips) {
-          // CRITICAL: NEVER match a group trip as a 1-on-1 friend split!
-          if (!isTrip1on1(t) || !belongsToMe(t)) continue;
-
-          // A. Direct friend_id match
-          if (
-            (resolvedProfileId && t.friend_id === resolvedProfileId) ||
-            (friend.id && t.friend_id === friend.id)
-          ) {
-            matchedTrip = t;
-            break;
-          }
-
-          // B. Match by friend_id and created_by bi-directionally
-          if (resolvedProfileId && currentUserId) {
-            if (
-              (t.friend_id === resolvedProfileId && t.created_by === currentUserId) ||
-              (t.created_by === resolvedProfileId && (t.friend_id === currentUserId || !t.friend_id))
-            ) {
-              matchedTrip = t;
-              break;
+      // A cached trip ID can prioritize a lookup, but only its roster can
+      // identify both people. In particular a stale friend_id proves nothing.
+      const candidates = get().trips.filter(t => ledgerKind(t) === 'friend_split');
+      candidates.sort((a,b) => Number(b.id === friend.defaultTripId) - Number(a.id === friend.defaultTripId));
+      for (const trip of candidates) {
+        let roster = get().members.filter(m => m.trip_id === trip.id);
+        if (roster.length < 2) {
+          try {
+            const raw = await AppStorage.getItem('@splityourtrip_local_details_' + trip.id);
+            if (raw) {
+              const cached = JSON.parse(raw).members;
+              if (Array.isArray(cached)) roster = cached.filter((m: TripMember) => m.trip_id === trip.id);
             }
-          }
-
-          // D. Match by members inside local trip details (ONLY if trip has at most 2 members!)
-          let tMembers: TripMember[] = get().members.filter(m => m.trip_id === t.id);
-          if (tMembers.length === 0) {
-            try {
-              const raw = await AppStorage.getItem('@splityourtrip_local_details_' + t.id);
-              if (raw) {
-                const parsed = JSON.parse(raw);
-                if (Array.isArray(parsed.members)) tMembers = parsed.members;
-              }
-            } catch {}
-          }
-
-          if (tMembers.length > 0 && tMembers.length <= 2) {
-            const hasFriend = tMembers.some(m => {
-              if (resolvedProfileId && (m.profile_id === resolvedProfileId || m.user_id === resolvedProfileId)) return true;
-              if (cleanFriendPhone && m.phone_number && normalizePhone(m.phone_number) === cleanFriendPhone) return true;
-              return false;
-            });
-
-            const hasMe = tMembers.some(m => {
-              if (currentUserId && (m.profile_id === currentUserId || m.user_id === currentUserId)) return true;
-              if (currentUserPhone && m.phone_number && normalizePhone(m.phone_number) === currentUserPhone) return true;
-              if (t.created_by === currentUserId) return true;
-              return false;
-            });
-
-            if (hasFriend && hasMe) {
-              matchedTrip = t;
-              break;
-            }
-          }
+          } catch {}
+          if (!active()) return null;
         }
+        if (matches(roster)) return trip;
       }
 
-      // 3. If defaultTripId exists but wasn't in memory, check Supabase directly (must be 1-on-1 and belong to current user!)
-      if (!matchedTrip && friend.defaultTripId && isValidUUID(friend.defaultTripId) && isSupabaseConfigured && currentUserId) {
-        try {
-          const client = supabase;
-          const { data: tripRow } = await withTimeout(
-            client
-              .from('trips')
-              .select('*')
-              .eq('id', friend.defaultTripId)
-              .or(`created_by.eq.${currentUserId},friend_id.eq.${currentUserId}`)
-              .maybeSingle(),
-            2500
-          ).catch(() => ({ data: null }));
-          if (tripRow && isTrip1on1(tripRow)) {
-            matchedTrip = tripRow as Trip;
-          }
-        } catch {}
-      }
-
-      // 4. If still not found, search Supabase strictly for 1-on-1 friend split trips belonging to current user
-      if (!matchedTrip && isSupabaseConfigured && currentUserId) {
-        try {
-          const client = supabase;
-
-          // A. Parallel bi-directional query by profile ID for 1-on-1 split trips
-          if (resolvedProfileId) {
-            const [q1, q2] = await Promise.all([
-              withTimeout(
-                client.from('trips').select('*').eq('trip_type', 'friend_split').eq('created_by', currentUserId).eq('friend_id', resolvedProfileId).limit(1),
-                2500
-              ).catch(() => ({ data: null })),
-              withTimeout(
-                client.from('trips').select('*').eq('trip_type', 'friend_split').eq('created_by', resolvedProfileId).eq('friend_id', currentUserId).limit(1),
-                2500
-              ).catch(() => ({ data: null })),
-            ]);
-
-            if (q1?.data && q1.data.length > 0) matchedTrip = q1.data[0] as Trip;
-            else if (q2?.data && q2.data.length > 0) matchedTrip = q2.data[0] as Trip;
-          }
-
-          // B. Fallback: Match by normalized phone number via trip_members when profile ID didn't match
-          if (!matchedTrip && cleanFriendPhone) {
-            const digitsOnly = cleanFriendPhone.replace(/\D/g, '');
-            const suffix = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : digitsOnly;
-            if (suffix.length >= 7) {
-              const { data: memberRows } = await withTimeout(
-                client
-                  .from('trip_members')
-                  .select('trip_id, phone_number')
-                  .ilike('phone_number', `%${suffix}%`)
-                  .limit(20),
-                2500
-              ).catch(() => ({ data: null }));
-
-              const candidateTripIds = Array.from(
-                new Set(
-                  (memberRows || [])
-                    .filter((m: any) => m.trip_id && m.phone_number && normalizePhone(m.phone_number) === cleanFriendPhone)
-                    .map((m: any) => m.trip_id as string)
-                )
-              );
-
-              if (candidateTripIds.length > 0) {
-                const { data: tripRows } = await withTimeout(
-                  client
-                    .from('trips')
-                    .select('*')
-                    .in('id', candidateTripIds)
-                    .eq('trip_type', 'friend_split')
-                    .or(`created_by.eq.${currentUserId},friend_id.eq.${currentUserId}`)
-                    .limit(1),
-                  2500
-                ).catch(() => ({ data: null }));
-
-                if (tripRows && tripRows.length > 0) {
-                  matchedTrip = tripRows[0] as Trip;
+      if (isSupabaseConfigured && (profileId || friend.defaultTripId || rawPhone)) {
+        // Discover only the viewer's direct ledgers. Check both member IDs
+        // again before caching or returning a trip, including on a cold start.
+        const own = await withTimeout(supabase.from('trip_members')
+          .select('trip_id').or(`profile_id.eq.${currentUserId},user_id.eq.${currentUserId}`), 5000);
+        if (!active() || own.error || !own.data) return null;
+        const ids = [...new Set(own.data.map(m => m.trip_id))];
+        if (ids.length) {
+          const direct = await withTimeout(supabase.from('trips').select('*')
+            .in('id', ids).eq('trip_type', 'friend_split'), 5000);
+          if (!active() || direct.error || !direct.data) return null;
+          const trips = (direct.data as Trip[]).filter(t => !deletedTripIdsSet.has(t.id));
+          if (trips.length) {
+            const members = await withTimeout(supabase.from('trip_members').select('*', { count: 'exact' })
+              .in('trip_id', trips.map(t => t.id)), 5000);
+            if (!active() || members.error || !members.data || members.count !== members.data.length) return null;
+            const roster = members.data as TripMember[];
+            const found = trips.find(t => matches(roster.filter(m => m.trip_id === t.id)));
+            if (found) {
+              set(state => ({ trips: [found, ...state.trips.filter(t => t.id !== found.id)] }));
+              const key = getUserTripsStorageKey(currentUserId);
+              AppStorage.getItem(key).then(raw => {
+                if (!active()) return;
+                const arr = raw ? JSON.parse(raw) : [];
+                if (!arr.some((t: Trip) => t.id === found.id)) {
+                  return AppStorage.setItem(key, JSON.stringify([found, ...arr]));
                 }
-              }
+              }).catch(() => {});
+              return found;
             }
           }
-
-        } catch (cloudErr) {
-          console.log('findOrCreateFriendSplitTrip cloud lookup notice:', cloudErr);
         }
       }
 
-      // 5. If matched trip found, cache it locally and return immediately!
-      if (matchedTrip) {
-        set(state => ({
-          trips: [matchedTrip!, ...state.trips.filter(t => t.id !== matchedTrip!.id)],
-        }));
-        const userTripsKey = getUserTripsStorageKey(currentUserId);
-        AppStorage.getItem(userTripsKey).then(raw => {
-          const arr = raw ? JSON.parse(raw) : [];
-          if (!arr.some((t: any) => t.id === matchedTrip!.id)) {
-            AppStorage.setItem(userTripsKey, JSON.stringify([matchedTrip, ...arr]));
-          }
-        }).catch(() => {});
-
-        // Opening an existing chat must not rewrite a profile or friend pointer.
-        return matchedTrip;
-      }
-
-      // 6. If no trip exists anywhere, create ONE shared trip atomically with both members!
-      const targetFriendId = (resolvedProfileId && isValidUUID(resolvedProfileId)) ? resolvedProfileId : undefined;
+      // An existing directory row must never create a replacement chat if its
+      // participants could not be verified.
+      if (!active() || friend.defaultTripId || (profileId && !isValidUUID(profileId))) return null;
+      const targetFriendId = profileId || undefined;
       const newTrip = await get().createTrip(
         'Split with ' + friend.name.trim(),
         currentUserId,
@@ -5499,19 +5204,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         [{ name: friend.name.trim(), phoneNumber: rawPhone || undefined }]
       );
 
-      if (newTrip) {
-        if (resolvedProfileId && isSupabaseConfigured) {
-          (async () => {
-            try {
-              const client = supabase;
-              await client.from('trips').update({ friend_id: resolvedProfileId }).eq('id', newTrip.id);
-            } catch {}
-          })();
-        }
-        return newTrip;
-      }
-
-      return null;
+      return active() ? newTrip : null;
     } catch (err: any) {
       console.log('findOrCreateFriendSplitTrip error:', err);
       return null;

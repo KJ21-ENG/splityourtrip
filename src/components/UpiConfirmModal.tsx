@@ -31,7 +31,8 @@ export default function UpiConfirmModal() {
     confirmAndSettle,
   } = useUpiPaymentStore();
 
-  const [screenshotUri, setScreenshotUri] = useState<string | null>(null);
+  const [proof, setProof] = useState<{ paymentId: string; uri: string } | null>(null);
+  const screenshotUri = proof && proof.paymentId === pendingPayment?.id ? proof.uri : null;
 
   if (!pendingPayment) return null;
 
@@ -44,7 +45,9 @@ export default function UpiConfirmModal() {
       });
 
       if (!res.canceled && res.assets && res.assets[0]?.uri) {
-        setScreenshotUri(res.assets[0].uri);
+        if (useUpiPaymentStore.getState().pendingPayment === pendingPayment) {
+          setProof({ paymentId: pendingPayment.id, uri: res.assets[0].uri });
+        }
       }
     } catch (e: any) {
       Alert.alert('Notice', 'Could not open photo gallery.');
@@ -52,12 +55,12 @@ export default function UpiConfirmModal() {
   };
 
   const handleConfirm = async () => {
-    await confirmAndSettle(screenshotUri);
-    setScreenshotUri(null);
+    if (await confirmAndSettle(screenshotUri, pendingPayment.id)) setProof(null);
   };
 
   const handleDismiss = () => {
-    setScreenshotUri(null);
+    if (isSubmitting) return;
+    setProof(null);
     dismissConfirmModal();
   };
 
@@ -137,7 +140,7 @@ export default function UpiConfirmModal() {
                 Will be attached as payment proof
               </Text>
             </View>
-            <TouchableOpacity onPress={() => setScreenshotUri(null)}>
+            <TouchableOpacity onPress={() => setProof(null)}>
               <Ionicons name="close-circle" size={22} color={colors.textMuted} />
             </TouchableOpacity>
           </View>

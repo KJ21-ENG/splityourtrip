@@ -1,5 +1,7 @@
 import PrivateImage from '../src/components/PrivateImage';
-import { inputPaise } from '../src/services/split';
+import { editAmount, reviewAmount, routedAmount, scannedAmount } from '../src/services/receiptAmountReview';
+import { ReceiptAmountChoices } from '../src/components/ReceiptAmountChoices';
+import type { ParsedPayment } from '../src/services/upiParser';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View,
@@ -23,7 +25,7 @@ import { useTripStore, findMyMember } from '../src/features/trips/useTripStore';
 import { useContactsStore, FriendContact } from '../src/features/contacts/useContactsStore';
 import { useAuthStore } from '../src/features/auth/useAuthStore';
 import { formatCurrencyAmount } from '../src/services/currency';
-import { extractPaymentFromScreenshot, getNativeSharedImageUri, getNativeSharedData, clearNativeSharedData, subscribeToSharedData, NativeSharedData } from '../src/services/receiptOcr';
+import { extractPaymentFromScreenshot, extractPaymentFromText, getNativeSharedData, clearNativeSharedData, subscribeToSharedData, NativeSharedData } from '../src/services/receiptOcr';
 import {
   computeRecentActivityMaps,
   filterGroupTrips,
@@ -80,6 +82,7 @@ export default function SharedPaymentScreen() {
     targetPhone?: string;
     targetProfileId?: string;
     amount?: string;
+    amountChoices?: string;
     title?: string;
     description?: string;
     category?: string;
@@ -96,10 +99,12 @@ export default function SharedPaymentScreen() {
   const [scanError, setScanError] = useState<string | null>(null);
 
   // Extracted values
-  const [detectedApp, setDetectedApp] = useState<
-    'super.money' | 'gpay' | 'phonepe' | 'paytm' | 'cred' | 'bhim' | 'navi' | 'amazon_pay' | 'whatsapp' | 'unknown'
-  >('unknown');
-  const [amountRupees, setAmountRupees] = useState(params.amount || '');
+  const [detectedApp, setDetectedApp] = useState<ParsedPayment['app']>('unknown');
+  const [draft, setDraft] = useState(() => routedAmount(params.amount, params.amountChoices));
+  const scanRevision = useRef(0);
+  const { amountPaise, needsChoice, canAutoSend } = reviewAmount(draft);
+  const hasAmount = amountPaise !== undefined;
+  const changeAmount = (text: string) => setDraft(previous => editAmount(previous, text));
   const [expenseTitle, setExpenseTitle] = useState(params.title || '');
   const [receiverName, setReceiverName] = useState(params.receiverName || '');
   const [description, setDescription] = useState(
@@ -130,6 +135,8 @@ export default function SharedPaymentScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [isNavigating, setIsNavigating] = useState(false);
+  const destinationDisabled = isNavigating || isScanning || needsChoice ||
+    (!hasAmount && (shareMode === 'instant_split' || !!draft.amount));
   const [selectedDestinationId, setSelectedDestinationId] = useState<string | null>(null);
   const [showScannerModal, setShowScannerModal] = useState(false);
   const [tripLastExpenseAt, setTripLastExpenseAt] = useState<Record<string, number>>({});
@@ -193,11 +200,11 @@ export default function SharedPaymentScreen() {
   }, [router]);
 
   const applyIncomingNativeMeta = useCallback((data: Partial<NativeSharedData>) => {
+    autoDispatchedShortcutRef.current = false;
     if (data.shareMode === 'manual_review' || data.shareMode === 'instant_split') {
       setShareMode(data.shareMode);
     }
     if ((data.targetKind === 'friend' || data.targetKind === 'trip') && data.targetId) {
-      autoDispatchedShortcutRef.current = false;
       setShareMode('instant_split');
       setDirectShortcutTarget({
         kind: data.targetKind,
@@ -207,7 +214,7 @@ export default function SharedPaymentScreen() {
         phone: data.targetPhone || undefined,
         profileId: data.targetProfileId || undefined,
       });
-    }
+    } else setDirectShortcutTarget(null);
   }, []);
 
   // Subscribe to shared data events if another image is shared while this screen is open
@@ -217,9 +224,10 @@ export default function SharedPaymentScreen() {
       if (data.imageUri) {
         setImageUri(data.imageUri);
         runOcrOnUri(data.imageUri, data.sharedText);
-      }
-      if (data.sharedText) {
+      } else if (data.sharedText) {
+        setImageUri(null);
         setSharedText(data.sharedText);
+        runParsingOnText(data.sharedText);
       }
     });
     return () => unsub();
@@ -227,6 +235,9 @@ export default function SharedPaymentScreen() {
 
   // Check for shared image or text from Android SEND Intent or route params
   useEffect(() => {
+    const revision = ++scanRevision.current;
+    setDraft(routedAmount(params.amount, params.amountChoices));
+    setIsScanning(false);
     async function checkIncoming() {
       let currentUri = params.imageUri || null;
       let currentText = params.sharedText || null;
@@ -249,6 +260,7 @@ export default function SharedPaymentScreen() {
 
       if (!currentUri && !currentText) {
         const nativeData = await getNativeSharedData();
+        if (revision !== scanRevision.current) return;
         applyIncomingNativeMeta(nativeData);
         if (nativeData.imageUri) currentUri = nativeData.imageUri;
         if (nativeData.sharedText) currentText = nativeData.sharedText;
@@ -257,17 +269,13 @@ export default function SharedPaymentScreen() {
         await clearNativeSharedData();
       }
 
-      if (currentUri) {
-        setImageUri(currentUri);
-      }
-      if (currentText) {
-        setSharedText(currentText);
-      }
+      if (revision !== scanRevision.current) return;
+      setImageUri(currentUri);
+      setSharedText(currentText);
 
       // If already scanned in BillScannerModal (with or without a detected amount), don't re-run OCR!
-      if (params.amount || params.ocrAttempted === '1') {
-        if (params.amount) setAmountRupees(params.amount);
-        else setShowEditFields(true);
+      if (params.amount || params.amountChoices || params.ocrAttempted === '1') {
+        setShowEditFields(!params.amount || !!params.amountChoices);
         if (params.title) setExpenseTitle(params.title);
         if (params.description) {
           setDescription(params.description);
@@ -288,18 +296,15 @@ export default function SharedPaymentScreen() {
       }
     }
     checkIncoming();
-  }, [params.imageUri, params.sharedText, params.amount, params.detectedApp]);
+    return () => { ++scanRevision.current; };
+  }, [params.imageUri, params.sharedText, params.amount, params.amountChoices, params.ocrAttempted, params.detectedApp, params.targetId]);
 
-  const applyParsedPayment = (parsed: any) => {
+  const applyParsedPayment = (parsed: ParsedPayment) => {
     setDetectedApp(parsed.app || 'unknown');
     setReceiverName(parsed.receiverName || '');
     setUpiTxnId(parsed.upiTxnId || '');
     setShowEditFields(!parsed.amountPaise);
-    if (!parsed.amountPaise) setAmountRupees('');
-    if (parsed.amountPaise) {
-      const rupees = parsed.amountPaise / 100;
-      setAmountRupees(rupees % 1 === 0 ? rupees.toString() : rupees.toFixed(2));
-    }
+    setDraft(scannedAmount(parsed));
     if (parsed.receiverName) {
       setDescription(`Paid to ${parsed.receiverName}`);
     } else if (parsed.billNumber) {
@@ -318,30 +323,34 @@ export default function SharedPaymentScreen() {
 
   // Run OCR on the selected/shared image (combined with sharedText if available)
   const runOcrOnUri = async (uri: string, extraText?: string | null) => {
+    const revision = ++scanRevision.current;
     try {
       setIsScanning(true);
       setScanError(null);
-      setAmountRupees('');
+      setDraft({ amount: '' });
       setDetectedApp('unknown');
       setReceiverName('');
       setUpiTxnId('');
       setSharedText(extraText || null);
       const result = await extractPaymentFromScreenshot(uri, extraText);
-      applyParsedPayment(result.parsed);
+      if (revision === scanRevision.current) applyParsedPayment(result.parsed);
     } catch (e: any) {
+      if (revision !== scanRevision.current) return;
       console.log('Error scanning receipt:', e);
+      setShowEditFields(true);
       setScanError('Could not auto-read receipt text. You can still fill in the details.');
     } finally {
-      setIsScanning(false);
+      if (revision === scanRevision.current) setIsScanning(false);
     }
   };
 
   // Run parser on plain text message/link
   const runParsingOnText = (text: string) => {
+    ++scanRevision.current;
+    setDraft({ amount: '' });
     try {
       setIsScanning(true);
       setScanError(null);
-      const { extractPaymentFromText } = require('../src/services/receiptOcr');
       const parsed = extractPaymentFromText(text);
       applyParsedPayment(parsed);
     } catch (e: any) {
@@ -405,13 +414,14 @@ export default function SharedPaymentScreen() {
     paymentDesc: string;
     prefillReceiver: string;
   }) => {
+    if (isScanning || needsChoice) return;
     const cleanTitle = expenseTitle.trim();
     const cleanNotes = opts.paymentDesc.trim();
     router.push({
       pathname: '/trip/[id]/add',
       params: {
         id: opts.tripId,
-        prefillAmount: amountRupees,
+        prefillAmount: draft.amount,
         prefillTitle: cleanTitle,
         prefillNotes: cleanNotes,
         prefillDescription: cleanTitle || cleanNotes,
@@ -466,8 +476,7 @@ export default function SharedPaymentScreen() {
     isFriendSplit: boolean;
     friend?: FriendContact;
   }) => {
-    const floatAmount = parseFloat(amountRupees);
-    if (isNaN(floatAmount) || floatAmount <= 0) {
+    if (isScanning || !amountPaise) {
       setShowEditFields(true);
       Alert.alert(
         'Enter Amount',
@@ -476,14 +485,10 @@ export default function SharedPaymentScreen() {
       return;
     }
 
-    const amountPaise = Math.round(floatAmount * 100);
     await loadTripDetails(opts.tripId);
     const tripMembers = useTripStore.getState().members.filter(m => m.trip_id === opts.tripId);
     const activeUserId = user?.id || profile?.id || 'local_user';
-    const myMember =
-      findMyMember(tripMembers, user?.id, currentUserPhone) ||
-      tripMembers.find(m => m.role === 'admin') ||
-      tripMembers[0];
+    const myMember = findMyMember(tripMembers, user?.id || profile?.id, currentUserPhone);
     const participantMemberIds = Array.from(new Set(tripMembers.map(m => m.id).filter(Boolean)));
 
     if (!myMember || participantMemberIds.length === 0) {
@@ -545,7 +550,7 @@ export default function SharedPaymentScreen() {
 
   // Handle selecting a friend (50/50 instant chat entry OR review form)
   const handleSelectFriend = async (friend: FriendContact) => {
-    if (isNavigating) return;
+    if (destinationDisabled) return;
     setIsNavigating(true);
     setSelectedDestinationId(friend.id);
 
@@ -582,7 +587,7 @@ export default function SharedPaymentScreen() {
 
   // Handle selecting Personal Expense (You)
   const handleSelectPersonal = async () => {
-    if (isNavigating) return;
+    if (destinationDisabled) return;
     setIsNavigating(true);
     setSelectedDestinationId('__personal__');
 
@@ -609,7 +614,7 @@ export default function SharedPaymentScreen() {
 
   // Handle selecting a group trip (50/50 equal split entry OR review form)
   const handleSelectTrip = async (tripId: string) => {
-    if (isNavigating) return;
+    if (destinationDisabled) return;
     setIsNavigating(true);
     setSelectedDestinationId(tripId);
 
@@ -641,9 +646,8 @@ export default function SharedPaymentScreen() {
   };
 
   // Execute 50/50 split directly for a friend or trip chosen via Android's Direct Share row
-  const dispatchDirectShortcutTarget = useCallback(
-    async (target: DirectShortcutTarget) => {
-      if (isNavigating) return;
+  const dispatchDirectShortcutTarget = async (target: DirectShortcutTarget) => {
+      if (isNavigating || isScanning || !amountPaise) return;
       setIsNavigating(true);
       setSelectedDestinationId(target.targetId);
 
@@ -694,27 +698,18 @@ export default function SharedPaymentScreen() {
         setIsNavigating(false);
         setSelectedDestinationId(null);
       }
-    },
-    [isNavigating, description, receiverName, contacts, trips, findOrCreateFriendSplitTrip]
-  );
+  };
 
   // Auto-submit once OCR completes when launched via a Direct Share contact/trip shortcut
   useEffect(() => {
     if (!directShortcutTarget || isScanning || isNavigating || autoDispatchedShortcutRef.current) {
       return;
     }
-    const parsedAmt = parseFloat(amountRupees);
-    if (!isNaN(parsedAmt) && parsedAmt > 0) {
+    if (canAutoSend && shareMode === 'instant_split') {
       autoDispatchedShortcutRef.current = true;
       dispatchDirectShortcutTarget(directShortcutTarget);
-    } else if (!imageUri && !sharedText) {
-      // Launched directly without readable amount -> let user enter amount
-      setShowEditFields(true);
-    } else if (!isScanning) {
-      // OCR finished without a valid amount
-      setShowEditFields(true);
     }
-  }, [directShortcutTarget, isScanning, isNavigating, amountRupees, imageUri, sharedText, dispatchDirectShortcutTarget]);
+  }, [directShortcutTarget, isScanning, isNavigating, canAutoSend, shareMode, dispatchDirectShortcutTarget]);
 
   const renderFriendRow = (
     contact: FriendContact,
@@ -744,7 +739,7 @@ export default function SharedPaymentScreen() {
           isSelected && { backgroundColor: colors.primaryLight },
         ]}
         onPress={() => handleSelectFriend(contact)}
-        disabled={isNavigating}
+        disabled={destinationDisabled}
         activeOpacity={0.7}
       >
         <View style={[styles.avatarCircle, { backgroundColor: getShareAvatarColor(contact.name) }]}>
@@ -805,7 +800,7 @@ export default function SharedPaymentScreen() {
           isSelected && { backgroundColor: colors.primaryLight },
         ]}
         onPress={() => handleSelectTrip(trip.id)}
-        disabled={isNavigating}
+        disabled={destinationDisabled}
         activeOpacity={0.7}
       >
         <View style={[styles.tripIconCircle, { backgroundColor: colors.primaryLight }]}>
@@ -869,7 +864,6 @@ export default function SharedPaymentScreen() {
   };
 
   const badge = getAppBadgeColor(detectedApp);
-  const hasAmount = inputPaise(amountRupees) > 0;
 
   return (
     <KeyboardAvoidingView
@@ -979,7 +973,7 @@ export default function SharedPaymentScreen() {
                     minimumFontScale={0.72}
                   >
                     {hasAmount
-                      ? formatCurrencyAmount(inputPaise(amountRupees), 'INR')
+                      ? formatCurrencyAmount(amountPaise, 'INR')
                       : '₹ --'}
                   </Text>
 
@@ -1034,13 +1028,14 @@ export default function SharedPaymentScreen() {
                 </View>
               ) : null}
 
+              <ReceiptAmountChoices draft={draft} currency="INR" onChange={changeAmount} />
               {/* Action row: Toggle edit fields */}
               <View style={[styles.cardDivider, { backgroundColor: colors.border }]} />
               <View style={styles.cardActionRow}>
                 <View style={styles.detectedTag}>
                   <Ionicons name={hasAmount ? 'checkmark-circle' : 'alert-circle'} size={16} color={hasAmount ? colors.success : colors.danger} />
                   <Text style={[styles.detectedTagText, { color: hasAmount ? colors.success : colors.danger }]}>
-                    {hasAmount ? 'Review amount before linking' : 'Enter a valid amount'}
+                    {hasAmount ? 'Review amount before linking' : needsChoice ? 'Choose or enter an amount' : 'Enter a valid amount'}
                   </Text>
                 </View>
 
@@ -1068,9 +1063,9 @@ export default function SharedPaymentScreen() {
                       styles.input,
                       { backgroundColor: colors.inputBackground, borderColor: colors.border, color: colors.text },
                     ]}
-                    value={amountRupees}
-                    onChangeText={setAmountRupees}
-                    keyboardType="numeric"
+                    value={draft.amount}
+                    onChangeText={changeAmount}
+                    keyboardType="decimal-pad"
                   />
 
 
@@ -1147,9 +1142,9 @@ export default function SharedPaymentScreen() {
               </Text>
             </View>
             <TouchableOpacity
-              style={[styles.directBannerBtn, { backgroundColor: colors.primary }]}
+              style={[styles.directBannerBtn, { backgroundColor: colors.primary, opacity: hasAmount ? 1 : 0.5 }]}
               onPress={() => dispatchDirectShortcutTarget(directShortcutTarget)}
-              disabled={isNavigating || isScanning}
+              disabled={isNavigating || isScanning || !hasAmount}
               activeOpacity={0.85}
             >
               {isNavigating ? (
@@ -1395,7 +1390,7 @@ export default function SharedPaymentScreen() {
               selectedDestinationId === '__personal__' && { backgroundColor: colors.primaryLight },
             ]}
             onPress={handleSelectPersonal}
-            disabled={isNavigating}
+            disabled={destinationDisabled}
             activeOpacity={0.75}
           >
             <View style={[styles.tripIconCircle, { backgroundColor: colors.primaryLight }]}>
@@ -1533,7 +1528,9 @@ export default function SharedPaymentScreen() {
           if (result.imageUri) {
             setImageUri(result.imageUri);
           }
-          setAmountRupees(result.amount || '');
+          ++scanRevision.current;
+          setIsScanning(false);
+          setDraft({ amount: result.amount, amountChoicesPaise: result.amountChoicesPaise });
           setReceiverName(result.receiverName || '');
           setUpiTxnId(result.upiTxnId || '');
           setSharedText(null);

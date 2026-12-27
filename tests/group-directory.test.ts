@@ -1,4 +1,4 @@
-import {searchContacts} from '../src/services/contactSearch';
+import {contactRows, searchContacts} from '../src/services/contactSearch';
 import {ledgerKind} from '../src/services/tripIdentity';
 
 const phoneBook = ['888-555-5512','888-555-1212'].map((phoneNumber,i)=>({
@@ -23,4 +23,14 @@ test('typed ledgers cannot be reclassified by their name',()=>{
     }
   }
   expect(ledgerKind({name:'Goa'})).toBe('group');
+});
+
+test('identical labels are distinct and stable when balance order changes',()=>{
+  const first={id:'a',name:'Pat',isRegistered:true};
+  const second={id:'b',name:'PAT',isRegistered:true};
+  expect(contactRows([second,first],[],'').map(c=>[c.id,c.displayHint])).toEqual([
+    ['b','Contact 2 of 2'],['a','Contact 1 of 2']
+  ]);
+  expect(contactRows([first,second],[],'pat').map(c=>c.displayHint)).toEqual(['Contact 1 of 2','Contact 2 of 2']);
+  expect(first).not.toHaveProperty('displayHint');
 });

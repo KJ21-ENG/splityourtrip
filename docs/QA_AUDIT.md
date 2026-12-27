@@ -8,7 +8,7 @@ GitHub Actions built the native 1.0.83 simulator app, build 83. The verified art
 
 | Layer | Current evidence |
 |---|---|
-| Source | TypeScript passed. Jest passed 172/172 after the QA-21 app fix |
+| Source | On 27 December, all 410 tests in 37 suites passed locally. TypeScript reported zero errors. See [interrupted expense moves](#qa-22-follow-up--interrupted-expense-moves--27-december-2026), [settlement checks](#qa-23--deleting-one-settlement-affected-other-payments--27-december-2026), [contact checks](#qa-21-follow-up--same-name-contacts--27-december-2026) and [report checks](#qa-28--identical-names-in-analyser-and-all-expenses--27-december-2026). |
 | Additional offline tests | Original service and image run passed 10/22. QA-09 rerun passed 22/22 with local Vision text, 23/23 passed in the expanded store lifecycle suite. Several failures exercise the same issue |
 | Frontend | QA-16 fixed locally. The same paused bill now shows “All settled up”. Analyser and history totals agreed |
 | Authenticated cloud checks | Read comparison plus successful owner-only create, edit, read and verified cleanup. Latest QA-18 comparison matched 134/134 IDs and amounts. Eight cloud bills lack split rows. QA-11 passed four disposable cloud cases with verified cleanup |
@@ -656,7 +656,7 @@ Cleanup removed two splits, one expense, three memberships and the trip. A serve
 
 **Regression.** TypeScript passed. Jest passed 172/172 across 12 suites including nine [isolation tests](../tests/friend-isolation.test.ts). The offline ledger passed 23/23. The regular bundle was restored and verified. Tapping Friends after startup showed 18 entries and no synthetic contact.
 
-**Remaining checks.** Account switches, an unrelated account and a newly registered account were simulated against the production summary code with test data. Physical-device and multi-account live login testing remain outstanding. The first signed-in comparison found 21 API contact IDs and 18 distinct lowercased names. Both store and UI suppress duplicate names. Review same-name contacts independently of membership validation.
+**Remaining checks.** Account switches, an unrelated account and a newly registered account were simulated against the production summary code with test data. Physical-device and multi-account live login testing remain outstanding. The first signed-in comparison found 21 API contact IDs and 18 distinct lowercased names. The original UI and store had several paths that suppressed namesakes. The 27 December QA-21 follow-up below covers the local fix. The exact original accounts have not been rechecked.
 
 ## Edge-case pass after the numbered QA fixes
 
@@ -799,3 +799,155 @@ The four local identities used a simulator test adapter. The three live test ide
 **Simulator.** In the [isolated six-member fixture](../scripts/qa-group-flow.js), entered a regular poll, disabled multiple answers, posted, switched Bus to Train and verified the counts. Posted a trip question, voted Yes and saw trip creation become available. The initial sheet clipped the bottom action, so the final layout moved it to a fixed header.
 
 **Final standard app check.** Verified the installed bundle on iPhone 13. The signed-in group's calendar loaded its poll list. Create poll and Back stayed inside the sheet. Paperclip → Poll opened the composer directly. Checked For a trip, typed a question and confirmed Post poll enabled in the fixed header. Left it unsent. TypeScript passed and all 188 Jest tests passed across 15 suites.
+
+### Polls in group chat — 2026-12-27
+
+This supersedes the earlier dropdown-only behavior. Polls appear in chronological order alongside messages. More details shows the voters per option. On an attendance poll, Create trip uses only Yes voters. The poll remains in chat after conversion.
+
+- **Live Supabase** — Confirmed the history function was missing, then deployed [group poll history](../supabase/migrations/20261227000000_group_poll_history.sql). The [hosted checks](../scripts/qa-history-hosted.sql) returned chat_history_verified for Alex and Bea. Checked timestamps, authors, attendance, multi-select answers and anonymous permissions. Rolled back all sample rows. This change covers group history only. The later poll management and trip-chat migrations were outside this deployment.
+- **Local PostgreSQL** — [20-member test](../scripts/qa-group-planning.cjs) passed. Verified chronological poll data, exclusion of outsiders, converted history, stale roster rejection and 10 Yes voters out of 20.
+- **iPhone 13** — In the [isolated fixture](../scripts/qa-chat-poll.js), voted Yes and opened More details. Alex and Bea voted Yes, Cal voted No. Created QA Goa with Alex and Bea only. Verified voting closed. This was a simulated conversion, independent of the live backend test.
+- **Regression** — TypeScript and group-polls.test.ts passed. Full Jest run had 201 passing tests and three UPI parser failures. Six additional suites could not load React Native or Expo Location in Node. These unrelated failures remain open.
+- **Post-deployment** — Anonymous API access returned HTTP 401 with permission denied. Installed and verified the current 1.0.89 JavaScript bundle on the existing 1.0.83 iOS simulator shell. The saved session had expired or was absent. Sign-in returned “Invalid login credentials”, so the final live group chat check remains pending. No real group message was posted.
+
+### QA-09 follow-up — 2026-12-27
+
+Reproduced all three UPI parser failures from the previous regression run. The scanner dropped the leading 2 from ₹25,000 and ✓ 25.000, producing ₹5,000. The currency check did not recognize thousands separators after two digits. The PhonePe wording “Paid ₹350 to Sharma Sweets” skipped the recipient rule and matched only the category word “Sweets”.
+
+The parser now compares marked amounts in paise using its existing separator rules and accepts a currency amount between “Paid” and “to”. Explicitly grouped six-digit amounts such as ₹2,50,000 are distinguished from bare postal codes. Tests also cover fractional amounts, INR with spaces and the complete payee name.
+
+Local checks passed for 95 tests across algorithms, receipt amounts and the mocked OCR pipeline, including the five stored Vision text samples. No external OCR service was called. No database change was required. This run did not scan fresh images or install a simulator build. Unmarked OCR strings such as 2500 remain ambiguous under the existing duplicate-symbol rule.
+TypeScript passed with zero errors.
+
+### QA-15 and QA-20 review — 2026-12-27
+
+Both creation redirects reuse the expense picker. QA-15 had a one-time action flag and two independent sheets that could outlive navigation. The picker now tracks route parameters, allows only one creation sheet, and unmounts sheets on blur. Both local route tests passed for contact → trip → contact, background links, repeated renders and switching to an expense destination. Native transition animation still needs a simulator retest.
+
+QA-20 was already corrected in shared-payment.tsx. The empty state uses “Enter a valid amount” and a positive amount uses “Review amount before linking”. Verified by source inspection only.
+
+### Ledger test environment — 2026-12-27
+
+Reproduced the six import failures before any assertions ran. The trip store now imports route services that load native linking and location libraries. Isolated only those native dependencies in the affected Node tests. No ledger logic, expected balances or production location behavior changed. All 267 tests in 27 suites passed, including the six recovered suites, both route tests and the scanner cases. No production records or schema were changed.
+
+### Trip route synchronization and poll locations — 2026-12-27
+
+**Reproduced locally.** With stop A on the server, the original chat helper built a replacement containing only B on a device without cached route data. The original merge also restored one stale stop when the server supplied an empty array.
+
+**Changes.** Chat additions read the shared route, append using the chat message ID and update only the stops and timestamp if the server version still matches. A conflict retries against the latest list up to three attempts. Route planner replacements reject a stale base instead of overwriting another person's changes. Explicit empty lists clear the route cache. Local trips and backends missing the optional route column retain device-only storage. A failed network request on a shared route requires a retry. Version checks depend on writers updating the trip timestamp.
+
+**Location scope.** The optional schema includes poll coordinates, but the current poll posting and history functions do not exchange them. Locations remain device-only and are labelled accordingly. Duplicate questions previously shared a location lookup key. The app now saves against the unique newly posted ID and skips ambiguous matches. Trip creation uses only the destination in the current submission. Previously cached pending destinations are ignored.
+
+**Checks.** The [synthetic two-client cases](../tests/route-sync.test.ts) cover simultaneous appends, repeat delivery, explicit clear, stale edits, missing route support, permission denial and exhausted retries. No live database, production trip, physical device or simulator changes were made in this pass.
+
+**Additional cache regression.** Saving a trip without a destination returned latitude and longitude 0 on reload. The coordinate validator now preserves missing values as null, keeps legitimate zeros and excludes out-of-range stops. [Cache tests](../tests/route-cache.test.ts) passed. The same-question poll regression passed. Final local run passed all 274 tests in 29 suites, TypeScript with zero errors and the whitespace check. Shared poll coordinates require a separate backend change. The remote concurrency checks used simulated clients, not production devices.
+
+### QA-09 · Ambiguous receipt amounts · 27 December 2026
+
+**Reproduced locally.** The payment parser returned 50000 paise for both bare 2500 and 7500 in a payment confirmation. The original values were 250000 and 750000 paise. Android Direct Share could also submit a manually entered amount after its first digit.
+
+**Fix.** An uncertain leading 2 or 7 now produces two candidates in paise and no prefilled amount. The original OCR text remains available in the parser result. The scanner, shared payment and trip expense forms accept a selection or a typed amount. Direct Share requires Send after either action. An unedited high-confidence payment can still use the shortcut. A clear currency marker, separated duplicate symbol or supporting subtotal can resolve the amount. The old symbol-correction button stays removed.
+
+**Local verification.** All 48 [parser](../tests/receipt-amounts.test.ts) and [mocked OCR](../tests/receipt-ocr.test.ts) checks passed. All 15 [review and save tests](../tests/receipt-review.test.ts) passed, including both alternatives, replacement scans, invalid inputs and exact splits in the local expense cache for two synthetic members. TypeScript passed on the app changes. These checks used synthetic text, saved OCR text and in-memory storage. No external OCR, live database or device test was performed.
+
+### QA-22 · Moving an expense · 27 December 2026
+
+**Reproduction.** Three local cases failed. A move reported success but left a second charge in the original trip, an unlinked account was assigned the first member as payer and an unrelated source trip was accepted. Saving the destination had replaced the active expense list before the source deletion checked it. The edit form also tried to update the new copy using the old ID.
+
+**Fix and checks.** The move verifies the source trip and destination account, saves the reviewed values once and checks for the new bill in the destination cache before removing the original. The original card and balance are updated without replacing the destination balances. Duplicate taps and moves of disputed bills are blocked. All seven [two-ledger checks](../tests/expense-move.test.ts) passed with in-memory storage, including a missing write and a custom split. See the [interrupted move tests](#qa-22-follow-up--interrupted-expense-moves--27-december-2026) for retry behavior and the remaining server limitation. No production record was moved.
+
+### QA-23 · Deleting one settlement affected other payments · 27 December 2026
+
+**Reproduction.** Two equal payments of 10001 paise had two linked cards and one unlinked card. Deleting one payment removed all three cards. Deleting the unlinked card also undid the first payment. The initial fix passed these three checks but failed six additional cases involving claim ID substrings, conflicting links, display labels and payment status.
+
+**Fix.** New settlements use the same ID for the expense, payment record and chat link. A payment reversal requires an exact link to a settlement in the same trip. Pending, rejected, conflicting and unlinked cards can be removed as messages only. Their confirmation now explains that balances will stay unchanged. The app checks the parsed link before deleting a matching chat row. The amount, a similar claim number or a mention in a note cannot select a payment for deletion.
+
+**Verification.** All 10 focused [settlement tests](../tests/expense-move.test.ts) passed. They cover both deletion directions, cached and active records, conflicting identifiers, another trip, ordinary notes, and a simulated backend with both message tables. TypeScript passed with zero errors. Older payment rows with independently generated IDs were left untouched. No payment was changed on a live account. Native confirmation dialogs and live sync remain unverified.
+
+### QA-24 · Payment claims in the wrong chat or with the wrong recipient · 27 December 2026
+
+**Reproduction.** With three synthetic members, a second Pat could respond to a claim intended for the first Pat. Settle Up sent one group claim and copied it to a new personal chat. The picker had removed the payer from its list and then tried to resolve the payer from that same filtered list. The amount 100.019 was rounded to 10002 paise.
+
+**Fix.** A payment now goes to the selected ledger only. The picker and chat use the full trip roster, require an identifiable payer and recipient and reject fractional paise. New pending cards use the payment_claim type read by Requests. Older payment_settlement cards remain readable. Acceptance and rejection verify the signed-in recipient against the latest card and the sender in that trip. Matching names, phone numbers, stale dialogs and extra taps cannot substitute for those checks. Edits no longer propagate by partial claim ID across chats.
+
+**Verification.** All 25 [claim](../tests/payment-claim.test.ts) and [Requests](../tests/requests.test.ts) tests passed. The actual form and accept handlers ran separately with synthetic stores. A 10001-paise claim produced one group message, no personal lookup and one exact allocation to the intended member after two simultaneous taps. TypeScript passed. This verifies one app process. Live database permissions, simultaneous responses on different devices and native UI remain untested.
+
+### QA-25 · A screenshot replaced the payment card · 27 December 2026
+
+**Reproduction.** With synthetic proof images, three outbox tests failed. Both message tables received an image in place of the payment. The amount, payer, recipient, status and settlement link were lost. The control without a proof passed.
+
+**Fix and checks.** The outbox now sends the payment fields and the uploaded proof URL together. The sender's cached card receives the same link. All four [proof cases](../tests/payment-outbox.test.ts), the existing retry timing test and the [card cache case](../tests/expense-move.test.ts) passed. This included an upload after queuing, a previously uploaded proof, a regular photo and a claim without a screenshot. The backend and storage were simulated. No real proof was uploaded and existing image-only messages were not reconstructed.
+
+### QA-26 · A rejected message was marked sent · 27 December 2026
+
+**Reproduction.** A simulated database rejected the primary and fallback writes. The outbox still fired the delivery callback, notified the recipient and discarded the queued claim. A second test reproduced the loss when the fallback threw an error.
+
+**Fix.** The outbox retains a failed message, preserves its ID on retry and can process unrelated messages. A successful insert into either supported message table acknowledges delivery. A duplicate must match the existing message ID, sender and trip. Already delivered messages do not trigger a second notification. Cancelling a queued card removes it from the outbox. The payment forms distinguish recording a pending claim from delivery.
+
+**Verification.** All 11 [outbox](../tests/payment-outbox.test.ts) and [retry timing](../tests/polling-optimization.test.ts) checks passed. The delayed upload test cancelled the card before the upload finished. Neither message table received it. The form and two-tap acceptance checks also passed again. These checks used simulated storage, backend responses and notifications. Delivery to other devices and cancellation following a completed remote write were not tested.
+
+### QA-27 · Duplicate UPI confirmations and account changes · 27 December 2026
+
+**Reproduction.** Two rapid taps recorded a settlement twice. Retrying a failed save generated a different expense ID. Switching accounts during a proof upload or attachment save let the previous session continue writing. During sign-in, the app could also delete an incoming user's pending payment if it read that user's storage while the previous profile was still active.
+
+**Fix.** Each pending payment keeps its ID on retry. Only one confirmation can run at a time, and the dialog and screenshot belong to that payment. The app waits until sign-in matches the active storage account before it restores a pending payment. If the session changes during a save, the app stops processing the old result, even after signing back into the same account.
+
+**Verification.** All 43 focused checks passed across [UPI confirmation](../tests/upi-confirmation.test.ts), [expense storage](../tests/expense-move.test.ts), [media privacy](../tests/media-privacy.test.ts) and [expense sync](../tests/expense-sync.test.ts). A double tap produced one expense, one payment row, one card and one notification. An old dialog could not attach its proof to a replacement payment. The delayed sign-in test restored the correct pending payment without recording a charge.
+
+**Limits.** These checks used synthetic accounts, in-memory storage and simulated backend responses. They do not verify a native UPI app, live delivery, simultaneous actions on separate devices or rollback of writes already accepted by the server. No real payment or historical record was changed.
+
+### QA-21 follow-up · Same-name contacts · 27 December 2026
+
+**Reproduction.** Seven synthetic cases failed. A friend named like the viewer disappeared along with their balance. Namesakes in the phonebook and manually added contacts could disappear. A manual entry could inherit another profile’s chat. A stale phonebook scan could rename a new account’s contact. Selecting the second of two registered users sharing a number opened the first chat with and without an outdated chat ID.
+
+**Fix.** Friends, Expenses and member pickers keep distinct identities. Where names and numbers are identical, a secondary label such as “Contact 1 of 2” distinguishes rows without changing the contact record. Labels follow the same IDs when the list is sorted. A direct chat lookup checks both the viewer and selected peer against the two-person roster before returning a destination. A previous account’s pending scan or lookup cannot populate the new session.
+
+**Local results.** All 62 checks passed across six suites, including [friend isolation](../tests/friend-isolation.test.ts) and [contact search](../tests/group-directory.test.ts). A synthetic backend returned 21 IDs and 18 distinct names. All 21 balances matched the expected shares, adding up to 210231 paise. Every row opened its expected chat. A fresh account saw none of them. The earlier live discrepancy remains unverified on the original account. No live accounts, phonebooks, database rows or storage policies were changed.
+
+**Guest linking follow-up.** The earlier [synthetic guest tests](../tests/friend-isolation.test.ts) caught success reports for missing and wrong member IDs, an explicit profile replaced by a phone lookup, repeated links and duplicate membership. Additional cases reproduced loss of a new chat message during linking and selection by a partial phone number. The link now checks the viewer and the exact unlinked guest, keeps the chosen profile, and refreshes the cached details after a server response. Previously recorded results were 38 passed across friend isolation and group directory. These checks include a simulated server rejecting a conflicting link. Separate member, split and trip writes are not atomic. A server write already accepted before sign-out is not rolled back.
+
+### QA-28 · Identical names in Analyser and All Expenses · 27 December 2026
+
+**Reproduction.** A local replay of the two screens’ filter logic used separate Goa trips and separate people named Pat. Only one trip appeared. Selecting the first Pat showed both bills. Analyser reported 20003 paise paid and 10002 paise as the share. A third Pat from contacts disappeared. The screens matched names and phones, and Analyser estimated an equal share when a matching split was missing.
+
+**Fix.** The two screens use the same [trip and person filters](../src/services/expenseFilters.ts) and [expense snapshot](../src/services/expenseAggregator.ts). Distinct IDs stay separate even when a phone and name match. A member ID, a linked account and its contact alias can identify the same person. Text search still finds names. Selecting a result uses its ID. The trip selector retains personal, group and trip activity. Direct splits remain in All. A payer with no allocated share has a zero share. Unresolved allocations cannot contribute estimated amounts.
+
+**Verification.** Replaying both screens returned two Goa choices, one bill for each Pat and zero bills for the independent contact. The first Pat paid 10001 paise with an exact share of 2700 paise. All 25 tests passed across [report filters](../tests/expense-filters.test.ts), [viewer attribution](../tests/expense-viewer.test.ts), [payer resolution](../tests/expense-payer.test.ts) and [directory balances](../tests/directory-summary.test.ts). TypeScript passed. The screen replay ran the calculations in memory with synthetic data. It did not render the native screens or access a live account.
+
+### QA-29 · View All lost Analyser filters · 27 December 2026
+
+**Reproduction.** All four View All actions opened expense history without the trip, person, timeframe, payment method and payer. An unsubmitted search draft became a filter. Two actions also reset the selected sort. In a synthetic handoff with eight settings, the links changed seven, seven, six and six settings respectively.
+
+**Fix and verification.** The four actions now send one set of applied filters. All Expenses restores them with [the history helper](../src/services/expenseHistory.ts). Running each action against the destination's initial state gave zero differences for each link. All three [route tests](../tests/expense-history.test.ts) passed, including a legacy sort option. The replay used the screen functions locally, without native navigation.
+
+### QA-30 · Calendar boundaries in expense history · 27 December 2026
+
+**Reproduction.** With the clock set to noon on 1 March 2026, both screens included February and 2 March in “This Month.” “Last 7 Days” also included a bill from 22 February. The filters used elapsed hours with no upper bound. Date-only bills were parsed at midnight UTC, which could move them to the previous day locally.
+
+**Fix.** Both screens use [the same history filters](../src/services/expenseHistory.ts). “Today” uses the device’s calendar day. “Last 7 Days” includes today and the previous six local dates. “This Month” starts on the first of the month and runs through today. All dates remain accessible with no date filter. A date without a time stays on the stated local day. A timestamp with a time zone still represents the original instant.
+
+**Verification.** Replaying both screens returned only 1 March for the month and the dates 23 February through 1 March for the week. All 36 focused checks in five suites passed separately in Asia/Kolkata and America/New_York. The [history regressions](../tests/expense-history.test.ts) include leap day, year-end, both daylight saving transitions, today’s last hour, tomorrow at midnight and a combined person, trip, payer, date, category, payment and amount search. These are local checks with synthetic dates and amounts.
+
+**Final local regression for QA-28 through QA-30.** All 389 tests in 36 suites passed in a single sequential run. TypeScript and the whitespace check passed. The screen replays used the actual filter functions and navigation handlers with synthetic input. Native taps, layout, real accounts and live backend behavior remain unverified in this pass. There was no release build, deployment, migration or change to live data.
+
+### QA-22 follow-up · Interrupted expense moves · 27 December 2026
+
+**Reproduction.** All seven initial failure tests failed. Retrying after an interruption could add another destination bill and chat card. The app could also report success after a failed write or a delete that affected zero rows. Further tests reproduced a stalled retry after a refresh, a move from an unavailable original, deletion of a changed original and moves involving newly disputed bills.
+
+**Local fix.** The [move code](../src/services/expenseMove.ts) saves the destination bill ID, creation token, split IDs and progress under the signed-in account before creating a copy. The [trip store](../src/features/trips/useTripStore.ts) checks persisted data separately from the in-memory fallback. A cloud move waits for the original to be readable and verifies the destination and its exact split rows before requesting removal of the original. The delete checks the original ID, trip, amount and description and must return the deleted ID. Deleting the parent also removes its shares under the existing schema.
+
+**How to retry.** Check both lists first. On the same device and account, retry the original move with the same destination and details. The app reuses the saved IDs. It refuses conflicting requests. A cloud move needs connectivity. Ordinary expense entry still supports offline saving.
+
+| Simulated interruption or change | Observed result after the fix |
+|---|---|
+| Restart after saving the destination, or a failed local write | The retry reused the saved bill. The test observed one destination chat card. A failure to persist recovery IDs prevented the first insert. |
+| Rejected insert, lost insert reply, or rejected splits followed by a refresh | The retry used one destination ID and restored shares of 5000 and 5001 paise for the 10001-paise bill. |
+| Delete rejected or no rows returned | The app reported an incomplete move and retained the original and its shares. A later confirmed retry completed the move. |
+| Different account, changed input or amount, missing destination, altered split or new dispute | The app stopped before removing the original. |
+| Server acknowledged deletion, then the local source write failed | A retry completed local cleanup without adding another bill. |
+| Server deleted the original but the reply was lost | The server had one destination bill. Both local lists still showed the charge. Retrying did not create another copy or claim success. This case remains unresolved. |
+
+**Remaining server work.** Both lists can show a charge between writes. A lost delete reply or a crash before saving the acknowledgement leaves the client unable to distinguish success from loss of access. A simultaneous edit to a separate split row can also race the final check. Guaranteeing one charge across devices requires a single database transaction that checks both ledgers, moves the bill and splits, and records the result against a unique move ID for retries. No existing duplicates were removed.
+
+**Scope.** All 21 [recovery tests](../tests/expense-move-recovery.test.ts) passed within 72 focused checks in six suites. The tests used the app store, simulated disk and database failures, synthetic identities and a restart simulated by clearing memory and reloading persisted data. No simulator session, live backend, real account, build, deployment or migration was used for this follow-up.
+
+**Full local regression.** All 410 tests in 37 suites passed sequentially. TypeScript reported zero errors and the whitespace check passed.

@@ -19,15 +19,15 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import * as FileSystem from 'expo-file-system';
+import { paymentAmount, paymentClaimFields, paymentParties } from '../services/paymentClaim';
+import { ledgerKind } from '../services/tripIdentity';
 import { useTheme } from '../theme/useThemeStore';
-import { useTripStore, Trip, TripMember, findMyMember, isValidUUID } from '../features/trips/useTripStore';
-import { useContactsStore, FriendContact, normalizePhone } from '../features/contacts/useContactsStore';
-import { useAuthStore, decodeBase64ToArrayBuffer } from '../features/auth/useAuthStore';
-import { useNotificationStore } from '../features/notifications/useNotificationStore';
-import { formatCurrencyAmount } from '../services/currency';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
-import { scaleFont, moderateScale } from '../theme/responsive';
+import { useTripStore, Trip, TripMember, findMyMember, generateUUID } from '../features/trips/useTripStore';
+import { useContactsStore, FriendContact } from '../features/contacts/useContactsStore';
+import { useAuthStore } from '../features/auth/useAuthStore';
+import { formatCurrencyAmount, getCurrencyInfo } from '../services/currency';
+import { isSupabaseConfigured } from '../lib/supabase';
+import { scaleFont, moderateScale, useResponsive } from '../theme/responsive';
 import TripCoverBadge from './TripCoverBadge';
 import { DraggableBottomSheet } from './DraggableBottomSheet';
 import { useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
@@ -49,6 +49,7 @@ export default function SettleUpModal({
   initialFriendId,
 }: SettleUpModalProps) {
   const insets = useSafeAreaInsets();
+  const { scaleFont } = useResponsive();
   const { colors, isDark } = useTheme();
   const { user, profile } = useAuthStore();
   const {
@@ -56,16 +57,23 @@ export default function SettleUpModal({
     sendMessage,
     findOrCreateFriendSplitTrip,
     members: allMembers,
-    addExpense,
     loadTripDetails,
     fetchTrips,
   } = useTripStore();
-  const { contacts, friendsSummary } = useContactsStore();
+  const { contacts } = useContactsStore();
 
   const [step, setStep] = useState<'select_target' | 'select_member' | 'enter_details'>('select_target');
   const [settleType, setSettleType] = useState<SettleType>('trip');
   const [selectedTrip, setSelectedTrip] = useState<Trip | null>(null);
-  const [tripMembersList, setTripMembersList] = useState<TripMember[]>([]);
+  const tripMembersList = useMemo(() => {
+    const roster = allMembers.filter(m => m.trip_id === selectedTrip?.id);
+    const me = findMyMember(roster, user?.id, profile?.phone_number);
+    return roster.filter(m => m.id !== me?.id && m.status !== 'declined');
+  }, [allMembers, selectedTrip?.id, user?.id, profile?.phone_number]);
+
+  useEffect(() => {
+    if (visible && selectedTrip) loadTripDetails(selectedTrip.id).catch(() => {});
+  }, [visible, selectedTrip?.id, loadTripDetails]);
   const [selectedReceiver, setSelectedReceiver] = useState<{
     id: string;
     name: string;
@@ -83,12 +91,7 @@ export default function SettleUpModal({
 
   // Group trips only (not 1-on-1 friend splits)
   const groupTrips = useMemo(() => {
-    return trips.filter(
-      t =>
-        t.trip_type !== 'friend_split' &&
-        !(t as any).is_friend_split &&
-        !t.name.toLowerCase().startsWith('split with ')
-    );
+    return trips.filter(t => ['trip', 'group'].includes(ledgerKind(t)));
   }, [trips]);
 
   // Filtered trips
@@ -110,6 +113,14 @@ export default function SettleUpModal({
   // Reset or pre-fill state on open
   useEffect(() => {
     if (visible) {
+      setStep('select_target');
+      setSelectedTrip(null);
+      setSelectedReceiver(null);
+      setAmountText('');
+      setNoteText('');
+      setScreenshotUri(null);
+      setPaymentMethod('cash');
+      setSearchQuery('');
       if (initialFriendId) {
         const friend = contacts.find(c => c.id === initialFriendId || c.profileId === initialFriendId);
         if (friend) {
@@ -122,47 +133,22 @@ export default function SettleUpModal({
         if (t) {
           setSelectedTrip(t);
           setSettleType('trip');
-          const curUserId = user?.id || '';
-          const mems = allMembers.filter(m => m.trip_id === t.id);
-          const otherMembers = mems.filter(
-            m => m.profile_id !== curUserId && m.user_id !== curUserId && m.display_name.toLowerCase() !== 'you'
-          );
-          if (otherMembers.length === 1 || t.trip_type === 'friend_split' || (t as any).is_friend_split) {
-            const targetMem = otherMembers[0] || mems[0];
-            if (targetMem) {
-              handleSelectTripMember(targetMem);
-              return;
-            }
+          const roster = allMembers.filter(m => m.trip_id === t.id);
+          const me = findMyMember(roster, user?.id, profile?.phone_number);
+          const peers = roster.filter(m => m.id !== me?.id && m.status !== 'declined');
+          if (me && peers.length === 1) {
+            handleSelectTripMember(peers[0]);
+            return;
           }
-          setTripMembersList(otherMembers.length > 0 ? otherMembers : mems);
           setStep('select_member');
           return;
         }
       }
-      setStep('select_target');
-      setSelectedTrip(null);
-      setSelectedReceiver(null);
-      setAmountText('');
-      setNoteText('');
-      setScreenshotUri(null);
-      setPaymentMethod('cash');
-      setSearchQuery('');
     }
   }, [visible, initialTripId, initialFriendId]);
 
-  const loadMembersForTrip = async (tripId: string) => {
-    const curUserId = user?.id || '';
-    const mems = allMembers.filter(m => m.trip_id === tripId);
-    // Exclude current user from receiver list
-    const otherMembers = mems.filter(
-      m => m.profile_id !== curUserId && m.user_id !== curUserId && m.display_name.toLowerCase() !== 'you'
-    );
-    setTripMembersList(otherMembers.length > 0 ? otherMembers : mems);
-  };
-
   const handleSelectTrip = (trip: Trip) => {
     setSelectedTrip(trip);
-    loadMembersForTrip(trip.id);
     setStep('select_member');
   };
 
@@ -182,7 +168,7 @@ export default function SettleUpModal({
       id: friend.id,
       name: friend.name,
       phone: friend.phoneNumber,
-      profileId: friend.profileId || friend.id,
+      profileId: friend.profileId,
     });
     setSelectedTrip(null);
     setStep('enter_details');
@@ -203,252 +189,94 @@ export default function SettleUpModal({
     }
   };
 
-  const handleLaunchUpiAndSettle = async () => {
-    const numAmt = parseFloat(amountText);
-    if (!numAmt || numAmt <= 0) {
-      Alert.alert('Invalid Amount', 'Please enter a valid payment amount.');
-      return;
-    }
-    if (!selectedReceiver) {
-      Alert.alert('Missing Receiver', 'Please select who you are paying.');
-      return;
-    }
-
-    const amountPaise = Math.round(numAmt * 100);
-    const currentUserId = user?.id || 'local_user';
-
-    let targetTripId: string | null = null;
-    let payerMemberId: string = currentUserId;
-    let receiverMemberId: string = selectedReceiver.memberId || selectedReceiver.id;
-
-    if (selectedTrip) {
-      targetTripId = selectedTrip.id;
-      const mems = tripMembersList.length > 0 ? tripMembersList : useTripStore.getState().members.filter(m => m.trip_id === selectedTrip.id);
-      const myMem = findMyMember(mems, currentUserId, (user as any)?.phone || (profile as any)?.phone_number);
-      if (myMem) payerMemberId = myMem.id;
-      const recMem = mems.find(m => m.id === selectedReceiver.memberId || m.id === selectedReceiver.id || m.profile_id === selectedReceiver.profileId);
-      if (recMem) receiverMemberId = recMem.id;
-    } else {
-      const friendObj: any = {
-        id: selectedReceiver.profileId || selectedReceiver.id,
-        name: selectedReceiver.name,
-        phoneNumber: selectedReceiver.phone || undefined,
-      };
-      const personalTrip = await findOrCreateFriendSplitTrip(friendObj);
-      if (personalTrip) {
-        targetTripId = personalTrip.id;
-        const pMembers = useTripStore.getState().members.filter(m => m.trip_id === personalTrip.id);
-        const myMem = findMyMember(pMembers, currentUserId, (user as any)?.phone || (profile as any)?.phone_number);
-        if (myMem) payerMemberId = myMem.id;
-        const recMem = pMembers.find(m => m.id !== payerMemberId) || pMembers[1] || pMembers[0];
-        if (recMem) receiverMemberId = recMem.id;
-      }
-    }
-
-    if (!targetTripId) {
-      Alert.alert('Error', 'Could not identify trip or friend split for settlement.');
-      return;
-    }
-
-    onClose();
-
-    useUpiPaymentStore.getState().startUpiPayment({
-      amountPaise,
-      receiverName: selectedReceiver.name,
-      receiverPhone: selectedReceiver.phone,
-      fromMemberId: payerMemberId,
-      toMemberId: receiverMemberId,
-      tripId: targetTripId,
-      tripName: selectedTrip?.name || 'Friend Split',
-      currency: 'INR',
+  // The picker excludes the payer. Resolve both IDs against the full current
+  // roster just before sending, and never open a friend ledger for a group claim.
+  const paymentDestination = async () => {
+    if (!selectedReceiver || !user?.id) throw new Error('Select a payment recipient.');
+    const trip = selectedTrip ?? await findOrCreateFriendSplitTrip({
+      id: selectedReceiver.id,
+      profileId: selectedReceiver.profileId || undefined,
+      name: selectedReceiver.name,
+      phoneNumber: selectedReceiver.phone || undefined,
     });
+    if (!trip) throw new Error('Could not open this trip or friend split.');
+    await loadTripDetails(trip.id);
+    const friend = ledgerKind(trip) === 'friend_split';
+    const parties = paymentParties(useTripStore.getState().members, trip.id, user.id,
+      selectedReceiver.memberId || selectedReceiver.profileId || undefined, friend);
+    if (!parties) throw new Error('Could not verify both members. Please select the recipient again.');
+    return { trip, friend, ...parties };
+  };
+
+  const handleLaunchUpiAndSettle = async () => {
+    const amountPaise = paymentAmount(amountText);
+    if (!amountPaise) {
+      Alert.alert('Invalid Amount', 'Enter a positive amount with up to two decimal places.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const { trip, payer, receiver } = await paymentDestination();
+      onClose();
+      await useUpiPaymentStore.getState().startUpiPayment({
+        amountPaise,
+        receiverName: receiver.display_name,
+        receiverPhone: receiver.phone_number,
+        fromMemberId: payer.id,
+        toMemberId: receiver.id,
+        tripId: trip.id,
+        tripName: trip.name,
+        currency: trip.currency || 'INR',
+      });
+    } catch (error) {
+      Alert.alert('Payment unavailable', error instanceof Error ? error.message : 'Select the recipient again.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleSubmit = async () => {
-    const numAmt = parseFloat(amountText);
-    if (!numAmt || numAmt <= 0) {
-      Alert.alert('Invalid Amount', 'Please enter a valid payment amount.');
+    const amountPaise = paymentAmount(amountText);
+    if (!amountPaise) {
+      Alert.alert('Invalid Amount', 'Enter a positive amount with up to two decimal places.');
       return;
     }
-    if (!selectedReceiver) {
-      Alert.alert('Missing Receiver', 'Please select who you are paying.');
-      return;
-    }
-
+    if (!selectedReceiver || !user?.id) return;
     setIsSubmitting(true);
     try {
-      const amountPaise = Math.round(numAmt * 100);
-      const currentUserId = user?.id || 'local_user';
-      const payerName =
-        profile?.full_name ||
-        profile?.name ||
-        user?.email?.split('@')[0] ||
-        'You';
-
-      const claimId = `claim_${Date.now()}`;
-      const displayText = `💸 ${paymentMethod === 'cash' ? '💵 Cash' : '📱 UPI'} Payment: ${formatCurrencyAmount(amountPaise, 'INR')}`;
-
-      let targetTripId: string | null = null;
-      let payerMemberId: string = currentUserId;
-      let receiverMemberId: string = selectedReceiver.memberId || selectedReceiver.id;
-      let personalTripObj: Trip | null = null;
-
-      if (selectedTrip) {
-        targetTripId = selectedTrip.id;
-        await loadTripDetails(selectedTrip.id);
-        const mems: TripMember[] =
-          tripMembersList.length > 0
-            ? tripMembersList
-            : useTripStore.getState().members.filter(m => m.trip_id === selectedTrip.id);
-
-        const myMem = findMyMember(mems, currentUserId, (user as any)?.phone || (profile as any)?.phone_number);
-        if (myMem) payerMemberId = myMem.id;
-
-        const recMem = mems.find(
-          m =>
-            m.id === selectedReceiver.memberId ||
-            m.id === selectedReceiver.id ||
-            m.profile_id === selectedReceiver.profileId ||
-            (selectedReceiver.phone && m.phone_number && normalizePhone(m.phone_number) === normalizePhone(selectedReceiver.phone))
-        );
-        if (recMem) receiverMemberId = recMem.id;
-      } else {
-        // Direct friend split trip
-        const friendObj: any = {
-          id: selectedReceiver.profileId || selectedReceiver.id,
-          name: selectedReceiver.name,
-          phoneNumber: selectedReceiver.phone || undefined,
-        };
-        personalTripObj = await findOrCreateFriendSplitTrip(friendObj);
-        if (personalTripObj) {
-          targetTripId = personalTripObj.id;
-          await loadTripDetails(personalTripObj.id);
-          const pMembers: TripMember[] = useTripStore.getState().members.filter(m => m.trip_id === personalTripObj!.id);
-
-          const myMem = findMyMember(pMembers, currentUserId, (user as any)?.phone || (profile as any)?.phone_number);
-          if (myMem) payerMemberId = myMem.id;
-
-          const recMem = pMembers.find(m => m.id !== payerMemberId) || pMembers[1] || pMembers[0];
-          if (recMem) receiverMemberId = recMem.id;
-        }
-      }
-
-      if (!targetTripId) {
-        throw new Error('Could not identify trip or friend split for settlement.');
-      }
+      const currentUserId = user.id;
+      const { trip, friend, payer, receiver } = await paymentDestination();
+      const targetTripId = trip.id;
+      const payerName = profile?.full_name || profile?.name || payer.display_name;
+      const formatted = formatCurrencyAmount(amountPaise, trip.currency);
+      const displayText = `💸 ${paymentMethod === 'cash' ? '💵 Cash' : '📱 UPI'} Payment: ${formatted}`;
 
       const cloudScreenshotUrl=screenshotUri && isSupabaseConfigured
         ? await uploadImageToSupabase('attachments',`settlements/${targetTripId}/${Date.now()}_proof.jpg`,screenshotUri)
         : null;
       if(screenshotUri&&!cloudScreenshotUrl)throw Error('Could not upload proof. Retry or remove the screenshot.');
-      const targetDesc = `${paymentMethod === 'cash' ? '💵 Cash' : '📱 UPI'} Settlement: ${payerName} paid ${selectedReceiver.name}`;
-
-      // Dispatch pending settlement claim payload to chats so receiver can verify and accept!
       const payload = {
-        type: 'payment_settlement',
-        claimId,
+        ...paymentClaimFields(payer, receiver, amountPaise, generateUUID()),
         text: displayText,
-        amountPaise,
-        status: 'pending',
-        settledAt: new Date().toISOString(),
         paymentMode: paymentMethod,
         note: noteText.trim() || (paymentMethod === 'cash' ? 'Settled in cash' : 'Paid via UPI'),
         payerName,
-        payerId: currentUserId,
-        payerMemberId,
-        payerPhone: (user as any)?.phone || (profile as any)?.phone_number || null,
-        receiverName: selectedReceiver.name,
-        receiverId: selectedReceiver.profileId || selectedReceiver.id,
-        receiverMemberId,
-        receiverPhone: selectedReceiver.phone || null,
+        receiverName: receiver.display_name,
         screenshotUrl: cloudScreenshotUrl,
         mediaUrl: cloudScreenshotUrl,
-        isTripRelated: Boolean(selectedTrip),
-        tripId: targetTripId,
-        tripName: selectedTrip?.name || personalTripObj?.name || null,
+        isTripRelated: !friend,
+        tripName: trip.name,
       };
+      const queued = await sendMessage(targetTripId, currentUserId, payerName, JSON.stringify(payload),
+        cloudScreenshotUrl ? { type: 'image', url: cloudScreenshotUrl, name: 'Payment_Screenshot.jpg' } : undefined,
+        friend ? 'individual' : 'group');
 
-      if (selectedTrip) {
-        // Send to group trip chat
-        await sendMessage(
-          selectedTrip.id,
-          currentUserId,
-          payerName,
-          JSON.stringify(payload),
-          cloudScreenshotUrl
-            ? {
-                type: 'image',
-                url: (cloudScreenshotUrl) as string,
-                name: 'Payment_Screenshot.jpg',
-              }
-            : undefined,
-          'group'
-        );
-
-        // Also send to personal chat between the two members
-        try {
-          const friendObj: any = {
-            id: selectedReceiver.profileId || selectedReceiver.id,
-            name: selectedReceiver.name,
-            phoneNumber: selectedReceiver.phone || undefined,
-          };
-          const personalTrip = await findOrCreateFriendSplitTrip(friendObj);
-          if (personalTrip && personalTrip.id !== selectedTrip.id) {
-            await sendMessage(
-              personalTrip.id,
-              currentUserId,
-              payerName,
-              JSON.stringify({ ...payload, personalTripId: personalTrip.id }),
-              cloudScreenshotUrl
-                ? {
-                    type: 'image',
-                    url: (cloudScreenshotUrl) as string,
-                    name: 'Payment_Screenshot.jpg',
-                  }
-                : undefined,
-              'individual'
-            );
-          }
-        } catch (pErr) {
-          console.warn('Notice sending to personal friend split:', pErr);
-        }
-      } else {
-        // Direct personal split
-        await sendMessage(
-          targetTripId,
-          currentUserId,
-          payerName,
-          JSON.stringify(payload),
-          cloudScreenshotUrl
-            ? {
-                type: 'image',
-                url: (cloudScreenshotUrl) as string,
-                name: 'Payment_Screenshot.jpg',
-              }
-            : undefined,
-          'individual'
-        );
-      }
-
-      // 4. Trigger Notification for receiver to verify and accept
-      useNotificationStore.getState().addNotification({
-        type: 'payment_claim',
-        title: `💸 ${paymentMethod.toUpperCase()} Settlement: ${formatCurrencyAmount(amountPaise, 'INR')}`,
-        message: `${payerName} recorded a payment of ${formatCurrencyAmount(amountPaise, 'INR')} to ${selectedReceiver.name}. Tap to verify and accept.`,
-        tripId: targetTripId,
-        amountPaise,
-        senderId: currentUserId,
-        senderName: payerName,
-      });
-
-      // 5. Synchronize friends balances and trips
-      await useContactsStore.getState().fetchFriendsSummary(currentUserId);
-      await fetchTrips(currentUserId);
-      await loadTripDetails(targetTripId);
+      if (!queued) throw new Error('Could not queue this payment. Please check your account.');
+      void fetchTrips(currentUserId).catch(() => {});
 
       Alert.alert(
-        'Payment Sent! 🎉',
-        `A pending ${paymentMethod.toUpperCase()} payment of ${formatCurrencyAmount(amountPaise, 'INR')} has been sent to ${selectedReceiver.name}.\n\nWhen they accept, it will be automatically deducted from your balances.`,
+        'Payment recorded',
+        `A pending ${paymentMethod.toUpperCase()} payment of ${formatted} for ${selectedReceiver.name} is in this chat.\n\nWhen they accept, it will be automatically deducted from your balances.`,
         [{ text: 'OK', onPress: onClose }]
       );
     } catch (e: any) {
@@ -465,6 +293,7 @@ export default function SettleUpModal({
       defaultHeight="56%"
       maxHeight="90%"
       sheetStyle={{
+        maxWidth: 640, alignSelf: 'center', width: '100%',
         backgroundColor: colors.card,
         borderColor: colors.border,
         paddingBottom: Math.max(insets.bottom, 20),
@@ -784,7 +613,7 @@ export default function SettleUpModal({
 
                 {/* Amount Input */}
                 <Text style={[styles.fieldLabel, { color: colors.text, marginTop: 16 }]}>
-                  Amount (₹)
+                  Amount ({getCurrencyInfo(selectedTrip?.currency).symbol})
                 </Text>
                 <View
                   style={[
@@ -792,12 +621,12 @@ export default function SettleUpModal({
                     { backgroundColor: colors.inputBackground, borderColor: colors.border },
                   ]}
                 >
-                  <Text style={[styles.currencyPrefix, { color: colors.primary }]}>₹</Text>
+                  <Text style={[styles.currencyPrefix, { color: colors.primary }]}>{getCurrencyInfo(selectedTrip?.currency).symbol}</Text>
                   <TextInput
                     style={[styles.amountInput, { color: colors.text }]}
                     placeholder="0"
                     placeholderTextColor={colors.textMuted}
-                    keyboardType="numeric"
+                    keyboardType="decimal-pad"
                     value={amountText}
                     onChangeText={setAmountText}
                   />
@@ -814,7 +643,10 @@ export default function SettleUpModal({
                       ]}
                       onPress={() => setAmountText(val)}
                     >
-                      <Text style={[styles.quickChipText, { color: colors.text }]}>₹{val}</Text>
+                      <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72}
+                        style={[styles.quickChipText, { color: colors.text, fontSize: scaleFont(13) }]}>
+                        {formatCurrencyAmount(Number(val) * 100, selectedTrip?.currency)}
+                      </Text>
                     </TouchableOpacity>
                   ))}
                 </View>
@@ -1129,6 +961,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   quickChipsRow: {
+    flexWrap: 'wrap',
     flexDirection: 'row',
     gap: 8,
     marginTop: 8,

@@ -1,8 +1,10 @@
 import { create } from 'zustand';
 import { AppState, AppStateStatus, Linking, Alert } from 'react-native';
 import { AppStorage } from '../../lib/storage';
+import { accountEpoch, accountId, onAccountChange } from '../../lib/accountScope';
+import { ledgerKind } from '../../services/tripIdentity';
 import { supabase, isSupabaseConfigured } from '../../lib/supabase';
-import { useTripStore, isValidUUID } from '../trips/useTripStore';
+import { useTripStore, isValidUUID, generateUUID } from '../trips/useTripStore';
 import { useAuthStore } from '../auth/useAuthStore';
 import { useContactsStore } from '../contacts/useContactsStore';
 import { useNotificationStore } from '../notifications/useNotificationStore';
@@ -11,6 +13,7 @@ import { uploadImageToSupabase } from '../../services/imageUpload';
 
 export interface PendingUpiPayment {
   id: string;
+  ownerId?: string;
   amountPaise: number;
   receiverName: string;
   receiverPhone?: string | null;
@@ -67,7 +70,7 @@ interface UpiPaymentState {
     currency?: string;
   }) => Promise<boolean>;
   dismissConfirmModal: () => void;
-  confirmAndSettle: (screenshotUri?: string | null) => Promise<boolean>;
+  confirmAndSettle: (screenshotUri?: string | null, expectedPaymentId?: string) => Promise<boolean>;
 }
 
 export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
@@ -78,20 +81,34 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
   initUpiListener: () => {
     if (appStateSubscription) return;
 
-    // Load any persisted pending payment
-    AppStorage.getItem(STORAGE_KEY).then(raw => {
-      if (raw) {
-        try {
-          const parsed: PendingUpiPayment = JSON.parse(raw);
-          // If within the last 30 minutes, restore it
-          if (Date.now() - parsed.initiatedAt < 30 * 60 * 1000) {
-            set({ pendingPayment: parsed });
-          } else {
-            AppStorage.removeItem(STORAGE_KEY).catch(() => {});
-          }
-        } catch {}
-      }
+    const restore = async () => {
+      // Session restoration can select the next storage namespace before auth publishes its user.
+      const ownerId = accountId();
+      if (!ownerId || ownerId !== useAuthStore.getState().user?.id || get().pendingPayment) return;
+      const epoch = accountEpoch();
+      const raw = await AppStorage.getItem(STORAGE_KEY);
+      if (!raw || epoch !== accountEpoch() || ownerId !== useAuthStore.getState().user?.id || get().pendingPayment) return;
+      try {
+        const parsed: PendingUpiPayment = JSON.parse(raw);
+        const age = Date.now() - parsed.initiatedAt;
+        if (age >= 0 && age < 30 * 60 * 1000 && (!parsed.ownerId || parsed.ownerId === ownerId)) {
+          // Upgrade older timestamp IDs once, within this account's storage.
+          const id = isValidUUID(parsed.id) ? parsed.id : generateUUID();
+          const pending = { ...parsed, ownerId, id };
+          set({ pendingPayment: pending, showConfirmModal: true });
+          if (id !== parsed.id) await AppStorage.setItem(STORAGE_KEY, JSON.stringify(pending));
+        } else {
+          await AppStorage.removeItem(STORAGE_KEY);
+        }
+      } catch {}
+    };
+    onAccountChange(() => {
+      set({ pendingPayment: null, showConfirmModal: false, isSubmitting: false });
     });
+    useAuthStore.subscribe((next, previous) => {
+      if (next.user?.id && next.user.id !== previous.user?.id) void restore();
+    });
+    void restore();
 
     let previousState: AppStateStatus = AppState.currentState;
 
@@ -115,9 +132,13 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
   },
 
   startUpiPayment: async params => {
-    const paymentId = `upi_${Date.now()}`;
+    const ownerId = useAuthStore.getState().user?.id;
+    if (!ownerId || ownerId !== accountId() || get().isSubmitting || !Number.isSafeInteger(params.amountPaise) || params.amountPaise <= 0 ||
+        !params.tripId || !params.fromMemberId || !params.toMemberId || params.fromMemberId === params.toMemberId) return false;
+    const epoch = accountEpoch();
     const pending: PendingUpiPayment = {
-      id: paymentId,
+      id: generateUUID(),
+      ownerId,
       amountPaise: params.amountPaise,
       receiverName: params.receiverName,
       receiverPhone: params.receiverPhone || null,
@@ -133,7 +154,8 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
     set({ pendingPayment: pending, showConfirmModal: false });
     await AppStorage.setItem(STORAGE_KEY, JSON.stringify(pending)).catch(() => {});
 
-    // Ensure listener is active
+    const stillPending = () => epoch === accountEpoch() && get().pendingPayment === pending;
+    if (!stillPending()) return false;
     get().initUpiListener();
 
     // Construct valid UPI URL
@@ -146,38 +168,40 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
     });
 
     try {
-      const supported = await Linking.canOpenURL('upi://pay').catch(() => false);
-      if (!supported) {
-        // Fallback: try opening directly anyway (Android intent chooser often accepts it)
-        await Linking.openURL(upiUrl);
-      } else {
-        await Linking.openURL(upiUrl);
-      }
+      await Linking.openURL(upiUrl);
       return true;
     } catch (err: any) {
       console.warn('Could not launch UPI app:', err?.message);
       // Even if direct launch fails, keep modal option available so user can confirm if they switched manually
       setTimeout(() => {
-        set({ showConfirmModal: true });
+        if (stillPending()) set({ showConfirmModal: true });
       }, 500);
       return false;
     }
   },
 
   dismissConfirmModal: () => {
+    if (get().isSubmitting) return;
     set({ showConfirmModal: false, pendingPayment: null });
     AppStorage.removeItem(STORAGE_KEY).catch(() => {});
   },
 
-  confirmAndSettle: async (screenshotUri?: string | null) => {
-    const pending = get().pendingPayment;
-    if (!pending) return false;
-
+  confirmAndSettle: async (screenshotUri, expectedPaymentId) => {
+    const { pendingPayment: pending, isSubmitting } = get();
+    const authStore = useAuthStore.getState();
+    const currentUserId = authStore.user?.id;
+    if (!pending || !currentUserId || currentUserId !== accountId() || isSubmitting ||
+        (expectedPaymentId && expectedPaymentId !== pending.id) ||
+        (pending.ownerId && pending.ownerId !== currentUserId) ||
+        !Number.isSafeInteger(pending.amountPaise) || pending.amountPaise <= 0 ||
+        !pending.tripId || !pending.fromMemberId || !pending.toMemberId ||
+        pending.fromMemberId === pending.toMemberId) return false;
+    const epoch = accountEpoch();
+    const stillPending = () => epoch === accountEpoch() && get().pendingPayment === pending &&
+      useAuthStore.getState().user?.id === currentUserId;
     set({ isSubmitting: true });
     try {
       const tripStore = useTripStore.getState();
-      const authStore = useAuthStore.getState();
-      const currentUserId = authStore.user?.id || 'local_user';
       const payerName = authStore.profile?.full_name || authStore.profile?.name || 'You';
 
       // 1. Upload proof screenshot if provided
@@ -196,7 +220,10 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
 
       // 2. Add settlement expense to deduct from balances mathematically
       const desc = `📱 UPI Settlement: ${payerName} paid ${pending.receiverName}`;
-      await tripStore.addExpense({
+      if (!stillPending()) return false;
+      const settlementExpenseId = pending.id;
+      const saved = await tripStore.addExpense({
+        expenseId: settlementExpenseId,
         tripId: pending.tripId,
         amountPaise: pending.amountPaise,
         description: desc,
@@ -209,11 +236,14 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
         attachmentUrl: cloudScreenshotUrl || screenshotUri || null,
         userId: currentUserId,
       });
+      if (!stillPending()) return false;
+      if (!saved) throw new Error('Settlement could not be saved. Check the participants and amount.');
 
-      // 3. Insert record into public.settlement_payments in Supabase
+      let syncFailed = false;
       if (isSupabaseConfigured && isValidUUID(pending.tripId)) {
         try {
-          await supabase.from('settlement_payments').insert({
+          const { error } = await supabase.from('settlement_payments').insert({
+            id: settlementExpenseId,
             trip_id: pending.tripId,
             from_member: pending.fromMemberId,
             to_member: pending.toMemberId,
@@ -222,15 +252,21 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
             note: 'Paid via UPI auto-settlement',
             paid_at: new Date().toISOString(),
           });
+          if (error && error.code !== '23505') syncFailed = true;
         } catch (spErr) {
+          syncFailed = true;
           console.log('settlement_payments insert notice:', spErr);
         }
       }
 
-      // 4. Send settlement card message into trip chat
+      if (!stillPending()) return false;
+      const trip = tripStore.trips.find(t => t.id === pending.tripId);
+      // Use the original ledger for the card, including direct friend payments.
       try {
         const payload = {
           type: 'payment_settlement',
+          expenseId: settlementExpenseId,
+          expense_id: settlementExpenseId,
           amountPaise: pending.amountPaise,
           payerId: pending.fromMemberId,
           payerName,
@@ -244,7 +280,7 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
           mediaUrl: cloudScreenshotUrl || screenshotUri || undefined,
           screenshotUrl: cloudScreenshotUrl || screenshotUri || undefined,
         };
-        await tripStore.sendMessage(
+        const queued = await tripStore.sendMessage(
           pending.tripId,
           currentUserId,
           payerName,
@@ -256,11 +292,16 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
                 name: 'Payment_Screenshot.jpg',
               }
             : undefined,
-          'group'
+          ledgerKind(trip) === 'friend_split' ? 'individual' : 'group'
         );
-      } catch {}
+        if (!queued) syncFailed = true;
+      } catch { syncFailed = true; }
 
-      // 5. Notify receiver
+      if (!stillPending()) return false;
+      // The expense was recorded. Clear it before optional notifications and refreshes.
+      await AppStorage.removeItem(STORAGE_KEY).catch(() => {});
+      if (!stillPending()) return false;
+      set({ showConfirmModal: false, pendingPayment: null, isSubmitting: false });
       useNotificationStore.getState().addNotification({
         type: 'payment_claim',
         title: `💸 UPI Settlement: ${formatCurrencyAmount(pending.amountPaise, pending.currency || 'INR')}`,
@@ -273,16 +314,16 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
       tripStore.loadTripDetails(pending.tripId).catch(() => {});
       tripStore.fetchTrips(currentUserId).catch(() => {});
 
-      // Clear pending payment
-      set({ showConfirmModal: false, pendingPayment: null, isSubmitting: false });
-      await AppStorage.removeItem(STORAGE_KEY).catch(() => {});
-
+      const formatted = formatCurrencyAmount(pending.amountPaise, pending.currency);
       Alert.alert(
-        'Settled! 🎉',
-        `${formatCurrencyAmount(pending.amountPaise, pending.currency || 'INR')} paid to ${pending.receiverName} has been deducted from balances.`
+        syncFailed ? 'Payment recorded locally' : 'Settlement recorded',
+        syncFailed
+          ? `The ${formatted} settlement was recorded. Some payment details could not sync. Check the ledger before trying again.`
+          : `${formatted} paid to ${pending.receiverName} has been deducted from balances.`
       );
       return true;
     } catch (e: any) {
+      if (!stillPending()) return false;
       console.warn('confirmAndSettle error:', e);
       set({ isSubmitting: false });
       Alert.alert('Error', e?.message || 'Could not record settlement.');

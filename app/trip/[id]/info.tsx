@@ -1,3 +1,4 @@
+import { contactForMember, includesContact, contactRows } from '../../../src/services/contactSearch';
 import PrivateImage from '../../../src/components/PrivateImage';
 import { ledgerKind } from '../../../src/services/tripIdentity';
 import React, { useEffect, useState, useCallback } from 'react';
@@ -23,9 +24,9 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter, Stack, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import * as Contacts from 'expo-contacts';
 import {
   useTripStore,
+  generateUUID,
   normalizeExpensesForTrip,
   computeBalances,
   findMyMember,
@@ -80,10 +81,11 @@ export default function TripInfoScreen() {
     generateInviteCode,
     findOrCreateFriendSplitTrip,
     getOrCreatePersonalTrip,
-    updateTrip,
+    changeRoute,
   } = useTripStore();
   const {
     contacts: storeContacts,
+    deviceContacts,
     isLoading: contactsStoreLoading,
     initContacts,
   } = useContactsStore();
@@ -115,9 +117,6 @@ export default function TripInfoScreen() {
   const [searchingUsers, setSearchingUsers] = useState(false);
   const [registeredUsers, setRegisteredUsers] = useState<
     Array<{ id: string; full_name: string; phone_number: string | null; avatar_url: string | null }>
-  >([]);
-  const [deviceContacts, setDeviceContacts] = useState<
-    Array<{ id: string; name: string; phoneNumber?: string; profileId?: string; isRegistered?: boolean }>
   >([]);
   const [loadingContacts, setLoadingContacts] = useState(false);
   const [guestNameInput, setGuestNameInput] = useState('');
@@ -342,10 +341,10 @@ export default function TripInfoScreen() {
 
   // Automatically ensure phone contacts are loaded when Add Member or Link Contact modal opens
   useEffect(() => {
-    if ((memberModalOpen || linkingGuestMember) && storeContacts.length === 0) {
+    if ((memberModalOpen || linkingGuestMember) && deviceContacts.length === 0) {
       initContacts();
     }
-  }, [memberModalOpen, linkingGuestMember, storeContacts.length]);
+  }, [memberModalOpen, linkingGuestMember, deviceContacts.length, initContacts]);
 
   useEffect(() => {
     setContactsVisibleCount(PAGE_SIZE);
@@ -359,42 +358,24 @@ export default function TripInfoScreen() {
   // Live search registered users
   useEffect(() => {
     const q = searchQuery.trim();
-    if (!q || q.length < 2) {
-      setRegisteredUsers([]);
-      setSearchingUsers(false);
-      return;
-    }
-
+    setRegisteredUsers([]);
+    setSearchingUsers(false);
+    if (!user?.id || q.length < 2) return;
+    let cancelled = false;
     const timer = setTimeout(async () => {
       setSearchingUsers(true);
       const results = await searchRegisteredUsers(q);
+      if (cancelled) return;
       setRegisteredUsers(results);
       setSearchingUsers(false);
     }, 250);
-
-    return () => clearTimeout(timer);
-  }, [searchQuery]);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [searchQuery, user?.id, searchRegisteredUsers]);
 
   const handleLoadDeviceContacts = async () => {
     try {
       setLoadingContacts(true);
       await initContacts(true);
-      const { status } = await Contacts.requestPermissionsAsync();
-      if (status === 'granted') {
-        const { data } = await Contacts.getContactsAsync({
-          fields: [Contacts.Fields.Name, Contacts.Fields.PhoneNumbers],
-        });
-        if (data && data.length > 0) {
-          const list = data
-            .filter(c => c.name && c.name.trim().length > 0)
-            .map(c => ({
-              id: c.id || `contact_${Math.random().toString(36).slice(2, 9)}`,
-              name: c.name,
-              phoneNumber: c.phoneNumbers?.[0]?.number || undefined,
-            }));
-          setDeviceContacts(list);
-        }
-      }
     } catch (err: any) {
       console.log('Error reading contacts:', err?.message);
     } finally {
@@ -539,21 +520,8 @@ export default function TripInfoScreen() {
           return;
         }
 
-        const cleanPhone = member.phone_number ? normalizePhone(member.phone_number) : '';
-        const cleanMemberName = (member.display_name || '').trim().toLowerCase();
-        const matchedContact = storeContacts.find(
-          c =>
-            (member.profile_id && c.profileId === member.profile_id) ||
-            (cleanPhone && c.cleanPhone === cleanPhone) ||
-            (cleanMemberName && c.name.trim().toLowerCase() === cleanMemberName)
-        );
-
-        const existingTripId = matchedContact?.defaultTripId;
-        if (existingTripId) {
-          AppStorage.setItem(`@splityourtrip_last_read_${existingTripId}`, String(Date.now())).catch(() => {});
-          router.push(`/trip/${existingTripId}`);
-          return;
-        }
+        if (member.profile_id && member.user_id && member.profile_id !== member.user_id) return;
+        const matchedContact = contactForMember(storeContacts, member);
 
         const phoneText =
           member.phone_number && member.phone_number !== 'Linked Contact'
@@ -564,7 +532,8 @@ export default function TripInfoScreen() {
           id: matchedContact?.id || member.id,
           name: member.display_name,
           phoneNumber: phoneText || undefined,
-          profileId: member.profile_id || matchedContact?.profileId || undefined,
+          profileId: member.profile_id || member.user_id || matchedContact?.profileId || undefined,
+          defaultTripId: matchedContact?.defaultTripId,
           isGuest: Boolean(member.is_guest && !phoneText && !member.profile_id),
         });
 
@@ -601,7 +570,9 @@ export default function TripInfoScreen() {
       const toName = effectiveMemberNamesMap[toMemberId] || 'Member';
       const desc = `${paymentMode === 'cash' ? '💵 Cash' : '📱 UPI'} Settlement: ${fromName} paid ${toName}`;
 
-      await addExpense({
+      const settlementExpenseId = generateUUID();
+      const saved = await addExpense({
+        expenseId: settlementExpenseId,
         tripId: id,
         amountPaise,
         description: desc,
@@ -613,11 +584,13 @@ export default function TripInfoScreen() {
         customSplits: [{ memberId: toMemberId, shareAmount: amountPaise }],
         userId: user?.id || 'local_user',
       });
+      if (!saved) throw new Error('Settlement could not be saved. Check the participants and amount.');
 
       if (isSupabaseConfigured && isValidUUID(id)) {
         try {
           const client = supabase;
           const { error: settlementError } = await client.from('settlement_payments').insert({
+            id: settlementExpenseId,
             trip_id: id,
             from_member: fromMemberId,
             to_member: toMemberId,
@@ -640,6 +613,8 @@ export default function TripInfoScreen() {
       try {
         const payload = {
           type: 'payment_settlement',
+          expenseId: settlementExpenseId,
+          expense_id: settlementExpenseId,
           amountPaise,
           payerId: fromMemberId,
           payerName: fromName,
@@ -701,44 +676,10 @@ export default function TripInfoScreen() {
     }
   };
 
-  // Merge contacts from useContactsStore + deviceContacts
-  const allCombinedContacts = React.useMemo(() => {
-    const map = new Map<
-      string,
-      { id: string; name: string; phoneNumber?: string; profileId?: string; isRegistered?: boolean }
-    >();
-    for (const sc of storeContacts) {
-      if (!sc.name || !sc.name.trim()) continue;
-      const key = sc.phoneNumber
-        ? sc.phoneNumber.replace(/[^0-9]/g, '').slice(-10)
-        : sc.name.trim().toLowerCase();
-      if (!map.has(key)) {
-        map.set(key, {
-          id: sc.id,
-          name: sc.name.trim(),
-          phoneNumber: sc.phoneNumber,
-          profileId: sc.profileId,
-          isRegistered: sc.isRegistered,
-        });
-      }
-    }
-    for (const dc of deviceContacts) {
-      if (!dc.name || !dc.name.trim()) continue;
-      const key = dc.phoneNumber
-        ? dc.phoneNumber.replace(/[^0-9]/g, '').slice(-10)
-        : dc.name.trim().toLowerCase();
-      if (!map.has(key)) {
-        map.set(key, {
-          id: dc.id,
-          name: dc.name.trim(),
-          phoneNumber: dc.phoneNumber,
-          profileId: dc.profileId,
-          isRegistered: dc.isRegistered,
-        });
-      }
-    }
-    return Array.from(map.values());
-  }, [storeContacts, deviceContacts]);
+  const allCombinedContacts = React.useMemo(
+    () => contactRows(storeContacts, deviceContacts, '', true),
+    [storeContacts, deviceContacts]
+  );
 
   const filteredContacts = React.useMemo(() => {
     if (!searchQuery.trim()) return allCombinedContacts;
@@ -1075,7 +1016,11 @@ export default function TripInfoScreen() {
           memberNamesMap={memberNamesMap}
           onUpdateRouteStops={async (nextStops: TripRouteStop[]) => {
             if (!id) return;
-            await updateTrip(id, { route_stops: nextStops });
+            try {
+              await changeRoute(id, {base:trip.route_stops ?? [], replace:nextStops});
+            } catch {
+              Alert.alert('Route not saved', 'Refresh the trip and check your connection and editing access before trying again.');
+            }
           }}
         />
       )}
@@ -2036,9 +1981,7 @@ export default function TripInfoScreen() {
                     </View>
 
                     {registeredUsers.slice(0, regUsersVisibleCount).map(reg => {
-                      const isAlreadyMember = members.some(
-                        m => m.profile_id === reg.id || m.user_id === reg.id
-                      );
+                      const isAlreadyMember = members.some(m => m.profile_id === reg.id || m.user_id === reg.id);
                       const isAddedNow = addedIds[reg.id];
                       const isAddingThis = addingMemberId === reg.id;
 
@@ -2114,12 +2057,7 @@ export default function TripInfoScreen() {
                     </View>
 
                     {paginatedContacts.map(contact => {
-                      const isAlreadyMember = members.some(
-                        m =>
-                          m.display_name.toLowerCase() === contact.name.toLowerCase() ||
-                          (contact.phoneNumber && m.phone_number === contact.phoneNumber) ||
-                          (contact.profileId && m.profile_id === contact.profileId)
-                      );
+                      const isAlreadyMember = members.some(m => includesContact(m, contact));
                       const isAddedNow = addedIds[contact.id];
                       const isAddingThis = addingMemberId === (contact.id || contact.name);
 
@@ -2158,11 +2096,11 @@ export default function TripInfoScreen() {
                             <Text style={[styles.contactItemName, { color: colors.text }]}>
                               {contact.name}
                             </Text>
-                            {contact.phoneNumber ? (
+                            {contact.displayHint || contact.phoneNumber ? (
                               <Text
                                 style={[styles.contactItemPhone, { color: colors.textSecondary }]}
                               >
-                                {contact.phoneNumber}
+                                {contact.displayHint || contact.phoneNumber}
                               </Text>
                             ) : null}
                           </View>
@@ -2328,7 +2266,7 @@ export default function TripInfoScreen() {
                       }}
                       onPress={async () => {
                         if (!linkingGuestMember) return;
-                        await linkGuestWithContact({
+                        const linked = await linkGuestWithContact({
                           tripId: id,
                           guestMemberId: linkingGuestMember.id,
                           guestName: linkingGuestMember.name,
@@ -2339,6 +2277,10 @@ export default function TripInfoScreen() {
                             profileId: linkDbResult.profileId,
                           },
                         });
+                        if (!linked) {
+                          Alert.alert('Could not link contact', 'Refresh the member list and select an unlinked guest.');
+                          return;
+                        }
                         setLinkingGuestMember(null);
                       }}
                     >
@@ -2414,12 +2356,16 @@ export default function TripInfoScreen() {
                         if (!linkingGuestMember || linkingContactId) return;
                         setLinkingContactId(contact.id);
                         try {
-                          await linkGuestWithContact({
+                          const linked = await linkGuestWithContact({
                             tripId: id,
                             guestMemberId: linkingGuestMember.id,
                             guestName: linkingGuestMember.name,
                             contact,
                           });
+                          if (!linked) {
+                            Alert.alert('Could not link contact', 'Refresh the member list and select an unlinked guest.');
+                            return;
+                          }
                           setLinkingGuestMember(null);
                         } finally {
                           setLinkingContactId(null);
@@ -2438,7 +2384,7 @@ export default function TripInfoScreen() {
                           {contact.name}
                         </Text>
                         <Text style={[styles.contactItemPhone, { color: colors.textSecondary }]}>
-                          {contact.phoneNumber || 'Phone Contact'}
+                          {contact.displayHint || contact.phoneNumber || 'Phone Contact'}
                         </Text>
                       </View>
                       <View

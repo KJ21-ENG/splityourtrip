@@ -1,3 +1,4 @@
+import { applyHistoryFilters, type HistoryFilters, type TimeframeFilter, type PayerFilter, type PaymentFilter } from '../../src/services/expenseHistory';
 import PrivateImage from '../../src/components/PrivateImage';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
@@ -29,8 +30,8 @@ import {
 import { useContactsStore } from '../../src/features/contacts/useContactsStore';
 import { useAuthStore } from '../../src/features/auth/useAuthStore';
 import { useExpenseSnapshot } from '../../src/services/useExpenseSnapshot';
-import { analyzeTripExpenses, AnalyzedExpenseItem, resolveExpenseViewer } from '../../src/services/expenseAggregator';
-import { Trip } from '../../src/types/database';
+import { analyzeSnapshot, AnalyzedExpenseItem } from '../../src/services/expenseAggregator';
+import { expenseTripOptions, expensePeople, selectedExpensePerson, expensePersonAmounts } from '../../src/services/expenseFilters';
 import { formatCurrencyAmount } from '../../src/services/currency';
 import AnalyserSkeleton from '../../src/components/AnalyserSkeleton';
 import { DraggableBottomSheet } from '../../src/components/DraggableBottomSheet';
@@ -61,22 +62,9 @@ const SORT_OPTIONS = [
 ] as const;
 
 type SortOptionId = (typeof SORT_OPTIONS)[number]['id'];
-type TimeframeFilter = 'all' | 'today' | 'week' | 'month';
-type PaymentFilter = 'all' | 'upi' | 'cash' | 'other';
-type PayerFilter = 'all' | 'me' | 'others';
 type ViewMode = 'all' | 'daily' | 'categories' | 'transactions';
 
-export interface PersonFilterItem {
-  id: string;
-  name: string;
-  isCurrentUser: boolean;
-  phone?: string | null;
-  tripIds: string[];
-  tripNames: string[];
-  expenseCount: number;
-  avatarUrl?: string | null;
-  isFriend?: boolean;
-}
+export type { PersonFilterItem } from '../../src/services/expenseFilters';
 
 interface DailySpendGroup {
   dateKey: string;
@@ -161,42 +149,7 @@ export default function AnalyserScreen() {
     router.push(`/trip/${tripId}/expense/${expenseId}`);
   };
 
-  // Unique Group Trips ONLY (excludes 1-on-1 friend splits)
-  const uniqueGroupTrips = useMemo(() => {
-    const groupOnly = trips.filter(
-      t =>
-        t &&
-        t.trip_type !== 'friend_split' &&
-        !(t as any).is_friend_split &&
-        !(typeof t.name === 'string' && t.name.toLowerCase().trim().startsWith('split with '))
-    );
-
-    const sorted = [...groupOnly].sort(
-      (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
-    );
-
-    const seenIds = new Set<string>();
-    const byNameMap = new Map<string, Trip>();
-
-    for (const t of sorted) {
-      if (!t || !t.id || seenIds.has(t.id)) continue;
-      seenIds.add(t.id);
-
-      const cleanName = (t.name || 'Trip').trim().toLowerCase();
-      const existing = byNameMap.get(cleanName);
-      if (!existing) {
-        byNameMap.set(cleanName, t);
-      } else {
-        const existingExpCount = allTripsData[existing.id]?.expenses?.length || 0;
-        const currentExpCount = allTripsData[t.id]?.expenses?.length || 0;
-        if (currentExpCount > existingExpCount) {
-          byNameMap.set(cleanName, t);
-        }
-      }
-    }
-
-    return Array.from(byNameMap.values());
-  }, [trips, allTripsData]);
+  const uniqueGroupTrips = useMemo(() => expenseTripOptions(trips), [trips]);
 
   const latestFiveGroupTrips = useMemo(() => {
     return uniqueGroupTrips.slice(0, INLINE_TRIPS_LIMIT);
@@ -227,339 +180,29 @@ export default function AnalyserScreen() {
     }, 250);
   };
 
-  // Deduplicated master trips across all trip types (group trips + direct friend splits)
-  // Used for total spending aggregation and friend filter so latest bills & expenses are never omitted
-  const allMasterTrips = useMemo(() => {
-    const seen = new Set<string>();
-    return trips.filter(t => {
-      if (!t?.id || seen.has(t.id)) return false;
-      seen.add(t.id);
-      return true;
-    });
-  }, [trips]);
+  const allRawExpenseItems = useMemo(() => analyzeSnapshot(
+    selectedTripFilter === 'all' ? trips : uniqueGroupTrips.filter(t => t.id === selectedTripFilter),
+    allTripsData, user?.id, currentUserPhone, userCurrency
+  ), [selectedTripFilter, trips, uniqueGroupTrips, allTripsData, user?.id, currentUserPhone, userCurrency]);
 
-  // Aggregate master raw expense items for the selected trip(s)
-  const allRawExpenseItems = useMemo(() => {
-    // When 'all' is selected: include group trips and friend direct splits so overall spending and friend filter include all expenses.
-    // When a specific group trip is selected: strictly isolate to that trip only.
-    const targetTrips =
-      selectedTripFilter === 'all'
-        ? allMasterTrips
-        : uniqueGroupTrips.filter(t => t.id === selectedTripFilter);
+  const availablePeople = useMemo(() => expensePeople(
+    trips, allTripsData, contacts, allRawExpenseItems, user?.id, currentUserPhone, selectedTripFilter
+  ), [trips, allTripsData, contacts, allRawExpenseItems, user?.id, currentUserPhone, selectedTripFilter]);
 
-    const items: AnalyzedExpenseItem[] = [];
+  const historyFilters = useMemo<HistoryFilters>(() => ({
+    tripId: selectedTripFilter, personId: selectedPersonFilter,
+    category: selectedCategoryFilter, search: appliedExpenseSearch,
+    timeframe: selectedTimeframe, payment: selectedPaymentMode,
+    payer: selectedPayerFilter, sort: selectedSort,
+  }), [selectedTripFilter, selectedPersonFilter, selectedCategoryFilter, appliedExpenseSearch,
+    selectedTimeframe, selectedPaymentMode, selectedPayerFilter, selectedSort]);
 
-    for (const t of targetTrips) {
-      const data = allTripsData[t.id];
-      if (!data) continue;
+  const openAllExpenses = () => router.push({ pathname: '/all-expenses', params: historyFilters });
 
-      items.push(...analyzeTripExpenses(
-        t, data.members, data.expenses, user?.id, currentUserPhone, userCurrency
-      ));
-    }
-
-    return items;
-  }, [selectedTripFilter, allMasterTrips, uniqueGroupTrips, allTripsData, user?.id, currentUserPhone, userCurrency]);
-
-  // Extract all distinct people (trip members + friends from contacts) across the currently selected trip scope (or all trips)
-  const availablePeople = useMemo<PersonFilterItem[]>(() => {
-    const targetTrips =
-      selectedTripFilter === 'all'
-        ? allMasterTrips
-        : uniqueGroupTrips.filter(t => t.id === selectedTripFilter);
-
-    const peopleMap = new Map<string, PersonFilterItem>();
-    const currentUserId = user?.id || profile?.id;
-
-    for (const t of targetTrips) {
-      const data = allTripsData[t.id];
-      if (!data) continue;
-
-      const myMember = resolveExpenseViewer(data.members || [], user?.id, currentUserPhone);
-
-      for (const m of data.members || []) {
-        const isCurrent = myMember?.id === m.id;
-
-        const key = isCurrent
-          ? '__current_user__'
-          : m.profile_id
-          ? m.profile_id
-          : m.phone_number
-          ? normalizePhone(m.phone_number)
-          : (m.display_name || 'Member').trim().toLowerCase();
-
-        let existing = peopleMap.get(key);
-        if (!existing) {
-          existing = {
-            id: key,
-            name: isCurrent ? 'You' : (m.display_name || 'Member').trim(),
-            isCurrentUser: isCurrent,
-            phone: m.phone_number || null,
-            tripIds: [t.id],
-            tripNames: [t.name || 'Trip'],
-            expenseCount: 0,
-            avatarUrl: null,
-            isFriend: false,
-          };
-          peopleMap.set(key, existing);
-        } else {
-          if (!existing.tripIds.includes(t.id)) {
-            existing.tripIds.push(t.id);
-            existing.tripNames.push(t.name || 'Trip');
-          }
-        }
-      }
-    }
-
-    // Merge friends from contacts store
-    if (Array.isArray(contacts)) {
-      for (const c of contacts) {
-        if (!c || !c.name) continue;
-        const cleanPhone = c.phoneNumber ? normalizePhone(c.phoneNumber) : null;
-        const isCurrent = Boolean(
-          (currentUserId && c.profileId === currentUserId) ||
-          (currentUserPhone && cleanPhone && normalizePhone(currentUserPhone) === cleanPhone)
-        );
-        if (isCurrent) continue;
-
-        const key = c.profileId
-          ? c.profileId
-          : cleanPhone
-          ? cleanPhone
-          : (c.name || 'Friend').trim().toLowerCase();
-
-        let existing = peopleMap.get(key);
-        if (!existing) {
-          const lowerName = (c.name || 'Friend').trim().toLowerCase();
-          for (const [_, val] of peopleMap.entries()) {
-            if ((val.name || '').trim().toLowerCase() === lowerName) {
-              existing = val;
-              break;
-            }
-          }
-        }
-
-        if (existing) {
-          existing.isFriend = true;
-          if (c.avatarUrl && !existing.avatarUrl) existing.avatarUrl = c.avatarUrl;
-          if (cleanPhone && !existing.phone) existing.phone = c.phoneNumber;
-        } else {
-          peopleMap.set(key, {
-            id: key,
-            name: (c.name || 'Friend').trim(),
-            isCurrentUser: false,
-            phone: c.phoneNumber || null,
-            tripIds: c.defaultTripId ? [c.defaultTripId] : [],
-            tripNames: [],
-            expenseCount: 0,
-            avatarUrl: c.avatarUrl || null,
-            isFriend: true,
-          });
-        }
-      }
-    }
-
-    // Add any explicit payers from raw expenses who are not yet in the map
-    for (const exp of allRawExpenseItems) {
-      if (exp.payerName && exp.payerName !== 'Member' && exp.payerName !== 'You') {
-        const lowerName = (exp.payerName || '').trim().toLowerCase();
-        let found = false;
-        for (const [_, val] of peopleMap.entries()) {
-          if ((val.name || '').trim().toLowerCase() === lowerName) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          peopleMap.set(lowerName, {
-            id: exp.paid_by || lowerName,
-            name: (exp.payerName || 'Member').trim(),
-            isCurrentUser: false,
-            phone: null,
-            tripIds: [exp.trip_id],
-            tripNames: [exp.trip_name || 'Trip'],
-            expenseCount: 0,
-            avatarUrl: null,
-            isFriend: false,
-          });
-        }
-      }
-    }
-
-    // Tally matching expenses for each person
-    for (const exp of allRawExpenseItems) {
-      for (const person of peopleMap.values()) {
-        const pLower = (person.name || '').toLowerCase().trim();
-        const matchesKey =
-          exp.involvedMemberKeys &&
-          (exp.involvedMemberKeys.includes(person.id) ||
-            (person.phone && exp.involvedMemberKeys.includes(normalizePhone(person.phone))));
-        const matchesName =
-          (exp.payerName && (exp.payerName || '').toLowerCase().trim() === pLower) ||
-          (exp.involvedMemberNames &&
-            exp.involvedMemberNames.some(
-              n => n === pLower || n.includes(pLower) || pLower.includes(n)
-            ));
-        const isPayer =
-          exp.paid_by === person.id ||
-          (exp.payerName && (exp.payerName || '').toLowerCase().trim() === pLower);
-
-        if (matchesKey || matchesName || isPayer) {
-          person.expenseCount += 1;
-        }
-      }
-    }
-
-    const list = Array.from(peopleMap.values());
-    list.sort((a, b) => {
-      if (a.isCurrentUser) return -1;
-      if (b.isCurrentUser) return 1;
-      if (b.expenseCount !== a.expenseCount) return b.expenseCount - a.expenseCount;
-      if (a.isFriend && !b.isFriend) return -1;
-      if (!a.isFriend && b.isFriend) return 1;
-      return (a.name || '').localeCompare(b.name || '');
-    });
-
-    return list;
-  }, [
-    selectedTripFilter,
-    allMasterTrips,
-    uniqueGroupTrips,
-    allTripsData,
-    selectedTripFilter,
-    user?.id,
-    profile?.id,
-    currentUserPhone,
-    contacts,
-    allRawExpenseItems,
-  ]);
-
-  // Filtered & Sorted Expenses List (Trip, Person, Search, Category, Timeframe, Payment, Payer, Sort)
-  const filteredAndSortedExpenses = useMemo(() => {
-    let result = [...allRawExpenseItems];
-
-    // 1. Person filter
-    if (selectedPersonFilter !== 'all') {
-      const targetPerson = availablePeople.find(
-        p =>
-          p.id === selectedPersonFilter ||
-          p.name.toLowerCase() === selectedPersonFilter.toLowerCase()
-      );
-      if (targetPerson) {
-        result = result.filter(exp => {
-          if (targetPerson.isCurrentUser) {
-            return (
-              exp.isMyExpense ||
-              (exp.involvedMemberKeys && exp.involvedMemberKeys.includes('__current_user__'))
-            );
-          }
-          const matchesKey =
-            exp.involvedMemberKeys &&
-            (exp.involvedMemberKeys.includes(targetPerson.id) ||
-              (targetPerson.phone &&
-                exp.involvedMemberKeys.includes(normalizePhone(targetPerson.phone))));
-          const matchesName =
-            exp.involvedMemberNames &&
-            exp.involvedMemberNames.includes(targetPerson.name.toLowerCase());
-          const isPayer =
-            exp.paid_by === targetPerson.id ||
-            exp.payerName.toLowerCase() === targetPerson.name.toLowerCase();
-          return matchesKey || matchesName || isPayer;
-        });
-      }
-    }
-
-    // 2. Search query (notes, trips, payers, categories, and involved members - applied when submitted or selected)
-    if (appliedExpenseSearch.trim()) {
-      const q = appliedExpenseSearch.toLowerCase().trim();
-      result = result.filter(exp => {
-        const descMatch = (exp.description || '').toLowerCase().includes(q);
-        const tripMatch = (exp.trip_name || '').toLowerCase().includes(q);
-        const payerMatch = (exp.payerName || '').toLowerCase().includes(q);
-        const catMatch = (exp.category || '').toLowerCase().includes(q);
-        const memberMatch =
-          exp.involvedMemberNames && exp.involvedMemberNames.some(n => n.includes(q));
-        const amtStr = (exp.amount / 100).toString();
-        const amtMatch = amtStr.includes(q);
-        return descMatch || tripMatch || payerMatch || catMatch || memberMatch || amtMatch;
-      });
-    }
-
-    // 3. Category filter
-    if (selectedCategoryFilter !== 'all') {
-      result = result.filter(
-        exp => (exp.category || '').toLowerCase() === selectedCategoryFilter.toLowerCase()
-      );
-    }
-
-    // 4. Timeframe filter
-    if (selectedTimeframe !== 'all') {
-      const now = new Date();
-      result = result.filter(exp => {
-        const diffMs = now.getTime() - exp.dateObj.getTime();
-        const diffDays = diffMs / (1000 * 60 * 60 * 24);
-        if (selectedTimeframe === 'today') {
-          return exp.dateObj.toDateString() === now.toDateString();
-        } else if (selectedTimeframe === 'week') {
-          return diffDays <= 7;
-        } else if (selectedTimeframe === 'month') {
-          return diffDays <= 30;
-        }
-        return true;
-      });
-    }
-
-    // 5. Payment mode filter
-    if (selectedPaymentMode !== 'all') {
-      result = result.filter(exp => {
-        if (selectedPaymentMode === 'other') {
-          return exp.payment_mode !== 'upi' && exp.payment_mode !== 'cash';
-        }
-        return exp.payment_mode === selectedPaymentMode;
-      });
-    }
-
-    // 6. Who paid filter
-    if (selectedPayerFilter !== 'all') {
-      result = result.filter(exp => {
-        if (exp.mySharePaise === null) return false;
-        if (selectedPayerFilter === 'me') {
-          return exp.isMyExpense;
-        }
-        return !exp.isMyExpense;
-      });
-    }
-
-    // 7. Sort
-    result.sort((a, b) => {
-      switch (selectedSort) {
-        case 'date_desc':
-          return b.dateObj.getTime() - a.dateObj.getTime();
-        case 'date_asc':
-          return a.dateObj.getTime() - b.dateObj.getTime();
-        case 'amount_desc':
-          return b.amount - a.amount;
-        case 'amount_asc':
-          return a.amount - b.amount;
-        case 'name_asc':
-          return (a.description || '').localeCompare(b.description || '');
-        default:
-          return b.dateObj.getTime() - a.dateObj.getTime();
-      }
-    });
-
-    return result;
-  }, [
-    allRawExpenseItems,
-    selectedPersonFilter,
-    availablePeople,
-    appliedExpenseSearch,
-    selectedCategoryFilter,
-    selectedTimeframe,
-    selectedPaymentMode,
-    selectedPayerFilter,
-    selectedSort,
-  ]);
+  const filteredAndSortedExpenses = useMemo(
+    () => applyHistoryFilters(allRawExpenseItems, availablePeople, historyFilters),
+    [allRawExpenseItems, availablePeople, historyFilters]
+  );
 
   // General spending analytics across the currently filtered dataset
   const analytics = useMemo(() => {
@@ -586,15 +229,7 @@ export default function AnalyserScreen() {
       other: 0,
     };
 
-    const targetPerson =
-      selectedPersonFilter !== 'all'
-        ? availablePeople.find(
-            p =>
-              p.id === selectedPersonFilter ||
-              p.name.toLowerCase() === selectedPersonFilter.toLowerCase()
-          )
-        : null;
-
+    const targetPerson = selectedExpensePerson(availablePeople, selectedPersonFilter);
     const isCustomPerson = Boolean(targetPerson && !targetPerson.isCurrentUser);
 
     for (const exp of filteredAndSortedExpenses) {
@@ -605,44 +240,14 @@ export default function AnalyserScreen() {
         maxExpense = exp;
       }
 
-      // Calculate Paid & Share based on active person filter
-      if (!exp.allocationIssue && isCustomPerson && targetPerson) {
-        const isPayer =
-          exp.paid_by === targetPerson.id ||
-          exp.payerName.toLowerCase() === targetPerson.name.toLowerCase();
-        if (isPayer) {
-          yourPaidPaise += exp.amount;
-        }
-
-        // Person's share in this expense
-        let personShareFound = false;
-        if (Array.isArray(exp.splits) && exp.splits.length > 0) {
-          const split = exp.splits.find(
-            (s: any) =>
-              s.member_id === targetPerson.id ||
-              s.profile_id === targetPerson.id ||
-              (targetPerson.phone &&
-                s.phone_number &&
-                normalizePhone(s.phone_number) === normalizePhone(targetPerson.phone))
-          );
-          if (split) {
-            yourSharePaise += Number(split.amount || split.share_amount || 0);
-            personShareFound = true;
-          }
-        }
-        if (
-          !personShareFound &&
-          exp.involvedMemberNames &&
-          exp.involvedMemberNames.includes(targetPerson.name.toLowerCase())
-        ) {
-          const splitCount = exp.splits && exp.splits.length > 0 ? exp.splits.length : 2;
-          yourSharePaise += Math.round(exp.amount / splitCount);
+      if (isCustomPerson && targetPerson) {
+        const amounts = expensePersonAmounts(exp, targetPerson.id);
+        if (amounts) {
+          yourPaidPaise += amounts.paidPaise;
+          yourSharePaise += amounts.sharePaise;
         }
       } else {
-        // Current user or overall view
-        if (exp.isMyExpense) {
-          yourPaidPaise += exp.amount;
-        }
+        if (exp.isMyExpense) yourPaidPaise += exp.amount;
         yourSharePaise += exp.mySharePaise ?? 0;
       }
 
@@ -816,16 +421,12 @@ export default function AnalyserScreen() {
 
   const selectedPersonName = useMemo(() => {
     if (selectedPersonFilter === 'all') return null;
-    return (
-      availablePeople.find(
-        p => p.id === selectedPersonFilter || p.name.toLowerCase() === selectedPersonFilter.toLowerCase()
-      )?.name || 'Friend'
-    );
+    return selectedExpensePerson(availablePeople, selectedPersonFilter)?.label || 'Unavailable person';
   }, [selectedPersonFilter, availablePeople]);
 
   const selectedTripName = useMemo(() => {
     if (selectedTripFilter === 'all') return null;
-    return uniqueGroupTrips.find(t => t.id === selectedTripFilter)?.name || 'Trip';
+    return uniqueGroupTrips.find(t => t.id === selectedTripFilter)?.label || 'Trip';
   }, [selectedTripFilter, uniqueGroupTrips]);
 
   const activeFiltersCount = useMemo(() => {
@@ -888,19 +489,19 @@ export default function AnalyserScreen() {
       const tripTitle =
         selectedTripFilter === 'all'
           ? `All Trips (${uniqueGroupTrips.length})`
-          : uniqueGroupTrips.find(t => t.id === selectedTripFilter)?.name || 'Trip';
+          : uniqueGroupTrips.find(t => t.id === selectedTripFilter)?.label || 'Trip';
 
       let message = `📊 Trip Spending Report: ${tripTitle}\n`;
       if (selectedPersonFilter !== 'all') {
         const pName =
-          availablePeople.find(p => p.id === selectedPersonFilter)?.name || 'Member';
+          selectedExpensePerson(availablePeople, selectedPersonFilter)?.label || 'Member';
         message += `👤 Filtered Person: ${pName}\n`;
       }
       message += `━━━━━━━━━━━━━━━━━━━━━\n`;
       message += `💰 Total Spending: ${formatCurrencyAmount(analytics.totalPaise, userCurrency)}\n`;
       const pPaidName =
         selectedPersonFilter !== 'all'
-          ? availablePeople.find(p => p.id === selectedPersonFilter)?.name || 'Member'
+          ? selectedExpensePerson(availablePeople, selectedPersonFilter)?.label || 'Member'
           : null;
       message += `👤 ${pPaidName ? `${pPaidName} Paid` : 'You Paid'}: ${analytics.yourPaidPaise === null ? '—' : formatCurrencyAmount(analytics.yourPaidPaise, userCurrency)}\n`;
       message += `🤝 ${pPaidName ? `${pPaidName}'s Share` : 'Your Share'}: ${analytics.yourSharePaise === null ? '—' : formatCurrencyAmount(analytics.yourSharePaise, userCurrency)}\n`;
@@ -1080,8 +681,7 @@ export default function AnalyserScreen() {
               </View>
               {searchSuggestions.people.map(p => {
                 const isSelected =
-                  selectedPersonFilter === p.id ||
-                  selectedPersonFilter.toLowerCase() === p.name.toLowerCase();
+                  selectedPersonFilter === p.id || p.aliases.includes(selectedPersonFilter);
                 return (
                   <TouchableOpacity
                     key={p.id}
@@ -1132,7 +732,7 @@ export default function AnalyserScreen() {
                           ]}
                           numberOfLines={1}
                         >
-                          {p.name} {p.isCurrentUser ? '(You)' : ''}
+                          {p.label} {p.isCurrentUser ? '(You)' : ''}
                         </Text>
                         {p.isFriend && (
                           <View
@@ -1241,7 +841,7 @@ export default function AnalyserScreen() {
                         ]}
                         numberOfLines={1}
                       >
-                        {t.name}
+                        {t.label}
                       </Text>
                       <Text style={[styles.suggestionSub, { color: colors.textSecondary }]}>
                         Tap to filter analysis for this trip
@@ -1429,7 +1029,7 @@ export default function AnalyserScreen() {
                 ]}
                 numberOfLines={1}
               >
-                {trip.name}
+                {trip.label}
               </Text>
             </TouchableOpacity>
           ))}
@@ -1738,16 +1338,7 @@ export default function AnalyserScreen() {
               {dailySpendingData.groups.length > INLINE_DAILY_GROUPS_LIMIT && (
                 <TouchableOpacity
                   style={[styles.viewMoreTopBtn, { backgroundColor: colors.primaryLight }]}
-                  onPress={() =>
-                    router.push({
-                      pathname: '/all-expenses',
-                      params: {
-                        search: appliedExpenseSearch || searchQuery || undefined,
-                        category: selectedCategoryFilter !== 'all' ? selectedCategoryFilter : undefined,
-                        sort: 'newest',
-                      },
-                    })
-                  }
+                  onPress={openAllExpenses}
                 >
                   <Text style={[styles.viewMoreTopText, { color: colors.primary, fontSize: sf(11.5) }]}>
                     {isSmall ? `All (${dailySpendingData.groups.length})` : `View All (${dailySpendingData.groups.length})`}
@@ -1905,16 +1496,7 @@ export default function AnalyserScreen() {
                   marginBottom: 16,
                 },
               ]}
-              onPress={() =>
-                router.push({
-                  pathname: '/all-expenses',
-                  params: {
-                    search: appliedExpenseSearch || searchQuery || undefined,
-                    category: selectedCategoryFilter !== 'all' ? selectedCategoryFilter : undefined,
-                    sort: 'newest',
-                  },
-                })
-              }
+              onPress={openAllExpenses}
             >
               <Text style={[styles.viewMoreCardBtnText, { color: colors.primary }]}>
                 View All Expenses ({filteredAndSortedExpenses.length})
@@ -2217,16 +1799,7 @@ export default function AnalyserScreen() {
               {filteredAndSortedExpenses.length > INLINE_EXPENSES_LIMIT && (
                 <TouchableOpacity
                   style={[styles.viewMoreTopBtn, { backgroundColor: colors.primaryLight }]}
-                  onPress={() =>
-                    router.push({
-                      pathname: '/all-expenses',
-                      params: {
-                        search: appliedExpenseSearch || searchQuery || undefined,
-                        category: selectedCategoryFilter !== 'all' ? selectedCategoryFilter : undefined,
-                        sort: selectedSort,
-                      },
-                    })
-                  }
+                  onPress={openAllExpenses}
                 >
                   <Text style={[styles.viewMoreTopText, { color: colors.primary, fontSize: sf(11.5) }]}>
                     {isSmall ? `All (${filteredAndSortedExpenses.length})` : `View All (${filteredAndSortedExpenses.length})`}
@@ -2366,16 +1939,7 @@ export default function AnalyserScreen() {
                       marginTop: 6,
                     },
                   ]}
-                  onPress={() =>
-                    router.push({
-                      pathname: '/all-expenses',
-                      params: {
-                        search: appliedExpenseSearch || searchQuery || undefined,
-                        category: selectedCategoryFilter !== 'all' ? selectedCategoryFilter : undefined,
-                        sort: selectedSort,
-                      },
-                    })
-                  }
+                  onPress={openAllExpenses}
                 >
                   <Text style={[styles.viewMoreCardBtnText, { color: colors.primary }]}>
                     View All Expenses ({filteredAndSortedExpenses.length})
@@ -2461,7 +2025,7 @@ export default function AnalyserScreen() {
                     />
                   </View>
                   <View style={{ flex: 1, marginHorizontal: 12 }}>
-                    <Text style={[styles.tripName, { color: colors.text, fontSize: sf(14.5) }]} numberOfLines={1}>{trip.name}</Text>
+                    <Text style={[styles.tripName, { color: colors.text, fontSize: sf(14.5) }]} numberOfLines={1}>{trip.label}</Text>
                     <Text style={[styles.tripMeta, { color: colors.textSecondary, fontSize: sf(11.5) }]} numberOfLines={1}>
                       {tripExps.length} {tripExps.length === 1 ? 'expense' : 'expenses'}
                     </Text>
@@ -2689,8 +2253,7 @@ export default function AnalyserScreen() {
               ) : (
                 modalMatchedPeople.map(p => {
                   const isSelected =
-                    selectedPersonFilter === p.id ||
-                    selectedPersonFilter.toLowerCase() === p.name.toLowerCase();
+                    selectedPersonFilter === p.id || p.aliases.includes(selectedPersonFilter);
                   return (
                     <TouchableOpacity
                       key={p.id}
@@ -2741,7 +2304,7 @@ export default function AnalyserScreen() {
                             ]}
                             numberOfLines={1}
                           >
-                            {p.name} {p.isCurrentUser ? '(You)' : ''}
+                            {p.label} {p.isCurrentUser ? '(You)' : ''}
                           </Text>
                           {p.isFriend && (
                             <View
@@ -2857,7 +2420,7 @@ export default function AnalyserScreen() {
                           ]}
                           numberOfLines={1}
                         >
-                          {t.name}
+                          {t.label}
                         </Text>
                         <Text
                           style={[styles.modalItemSub, { color: colors.textSecondary }]}
@@ -3250,7 +2813,7 @@ export default function AnalyserScreen() {
                         <Ionicons name="airplane" size={18} color={colors.primary} />
                       </View>
                       <View style={{ flex: 1, marginHorizontal: 12 }}>
-                        <Text style={[styles.tripName, { color: colors.text }]}>{trip.name}</Text>
+                        <Text style={[styles.tripName, { color: colors.text }]}>{trip.label}</Text>
                         <Text style={[styles.tripMeta, { color: colors.textSecondary }]}>
                           {tripExps.length} {tripExps.length === 1 ? 'expense' : 'expenses'}
                         </Text>

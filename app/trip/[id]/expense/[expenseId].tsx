@@ -28,6 +28,7 @@ import {
   normalizeExpensesForTrip,
   findMyMember,
 } from '../../../../src/features/trips/useTripStore';
+import { moveIncompleteMessage } from '../../../../src/services/expenseMove';
 import { useAuthStore } from '../../../../src/features/auth/useAuthStore';
 import { useTheme } from '../../../../src/theme/useThemeStore';
 import { useResponsive } from '../../../../src/theme/responsive';
@@ -596,7 +597,7 @@ export default function BillDetailScreen() {
                 params: { id: targetTripId },
               });
             } else {
-              Alert.alert('Error', 'Could not move bill to the selected entity. Please try again.');
+              Alert.alert('Move incomplete', moveIncompleteMessage);
             }
           },
         },

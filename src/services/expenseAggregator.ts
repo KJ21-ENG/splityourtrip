@@ -28,6 +28,8 @@ export interface AnalyzedExpenseItem {
   allocationIssue?: Expense['allocationIssue'];
   syncState?: Expense['syncState'];
   splits?: any[];
+  payerKey?: string;
+  participantShares?: { personId: string; amountPaise: number }[];
   involvedMemberKeys?: string[];
   involvedMemberNames?: string[];
 }
@@ -96,8 +98,42 @@ export async function fetchAllTripsExpenses(
 // The store also supports an anonymous offline guest. Reporting must wait for
 // the viewer's identity instead of attributing the guest admin's transactions.
 export function resolveExpenseViewer(members: TripMember[], userId?: string, phone?: string) {
-  if (!userId && !normalizePhone(phone)) return undefined;
-  return findMyMember(members, userId, phone);
+  if (userId) {
+    const linked = members.filter(m => m.profile_id === userId || m.user_id === userId);
+    if (linked.length) {
+      if (linked.length !== 1 || (linked[0].profile_id && linked[0].user_id &&
+          linked[0].profile_id !== linked[0].user_id)) return undefined;
+      return findMyMember(linked, userId, null);
+    }
+  }
+  const number = normalizePhone(phone);
+  if (!number) return undefined;
+  const matches = members.filter(m => normalizePhone(m.phone_number) === number);
+  if (matches.length !== 1 || (userId && (matches[0].profile_id || matches[0].user_id))) return undefined;
+  return findMyMember(matches, userId, phone);
+}
+
+export const VIEWER_KEY = '__current_user__';
+
+// Alias resolution is local to a ledger. Never use a label or a shared number
+// to combine two different people, even when they paid the same amount.
+export function expenseRoster(members: TripMember[], userId?: string, phone?: string) {
+  const viewer = resolveExpenseViewer(members, userId, phone);
+  const aliases = new Map<string, TripMember | null>();
+  for (const m of members) {
+    const keys = m.profile_id && m.user_id && m.profile_id !== m.user_id
+      ? [m.id] : [m.id, m.profile_id, m.user_id];
+    for (const id of keys) {
+      if (id) aliases.set(id, aliases.has(id) && aliases.get(id) !== m ? null : m);
+    }
+  }
+  const resolve = (id?: string | null) => id ? aliases.get(id) ?? undefined : undefined;
+  const key = (m: TripMember) => {
+    if (m === viewer) return VIEWER_KEY;
+    const profileId = m.profile_id || m.user_id;
+    return profileId && resolve(profileId) === m ? profileId : m.id;
+  };
+  return { viewer, resolve, key };
 }
 
 export function analyzeTripExpenses(
@@ -109,56 +145,49 @@ export function analyzeTripExpenses(
   userCurrency = 'INR'
 ): AnalyzedExpenseItem[] {
   const items: AnalyzedExpenseItem[] = [];
-  const myMember = resolveExpenseViewer(tMembers, userId, currentUserPhone);
+  const roster = expenseRoster(tMembers.filter(m => m.trip_id === t.id), userId, currentUserPhone);
 
   for (const exp of normalizedExps) {
+    if (exp.trip_id !== t.id) continue;
     const rawDate = exp.date || exp.expense_date || exp.created_at || new Date().toISOString();
-    const dObj = new Date(rawDate);
+    // A calendar-only expense date represents the local day, not UTC midnight.
+    const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawDate);
+    const dObj = day ? new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])) : new Date(rawDate);
     const validDateObj = isNaN(dObj.getTime()) ? new Date() : dObj;
 
-    const pMember = tMembers.find(
-      m => m.id === exp.paid_by || (m.profile_id && m.profile_id === exp.paid_by)
-    );
+    const pMember = roster.resolve(exp.paid_by);
+    const payerKey = pMember ? roster.key(pMember) : undefined;
     const payer = exp.payerName || pMember?.display_name || 'Member';
-    const payerName = !myMember && payer.trim().toLowerCase() === 'you' ? 'Member' : payer;
-    const isMyExpense = Boolean(
-      !exp.allocationIssue && myMember &&
-        (exp.paid_by === myMember.id ||
-          (myMember.profile_id && exp.paid_by === myMember.profile_id))
-    );
-
-    const mySplit = myMember && exp.splits?.find(s =>
-      s.member_id === myMember.id || (myMember.profile_id && s.profile_id === myMember.profile_id)
-    );
-    const mySharePaise = myMember && !exp.allocationIssue ? Number(mySplit?.amount ?? mySplit?.share_amount ?? 0) : null;
-
+    const payerName = !roster.viewer && payer.trim().toLowerCase() === 'you' ? 'Member' : payer;
     const involvedMemberKeys = new Set<string>();
     const involvedMemberNames = new Set<string>();
-
-    if (exp.paid_by) involvedMemberKeys.add(exp.paid_by);
-    if (pMember?.profile_id) involvedMemberKeys.add(pMember.profile_id);
-    if (pMember?.phone_number) involvedMemberKeys.add(normalizePhone(pMember.phone_number));
+    const shares = new Map<string, number>();
+    let allocationIssue = exp.allocationIssue;
+    if (payerKey) involvedMemberKeys.add(payerKey);
     if (payerName) involvedMemberNames.add(payerName.toLowerCase());
-    if (isMyExpense) {
-      involvedMemberKeys.add('__current_user__');
-      involvedMemberNames.add('you');
-    }
 
-    if (Array.isArray(exp.splits)) {
-      for (const s of exp.splits) {
-        if (s.member_id) involvedMemberKeys.add(s.member_id);
-        if (s.profile_id) involvedMemberKeys.add(s.profile_id);
-        const sm = tMembers.find(m => m.id === s.member_id || (m.profile_id && m.profile_id === s.profile_id));
-        if (sm?.display_name && sm.display_name.trim().toLowerCase() !== 'you') {
-          involvedMemberNames.add(sm.display_name.toLowerCase());
-        }
-        if (sm?.phone_number) involvedMemberKeys.add(normalizePhone(sm.phone_number));
-        if (myMember && (s.member_id === myMember.id || (myMember.profile_id && s.profile_id === myMember.profile_id))) {
-          involvedMemberKeys.add('__current_user__');
-          involvedMemberNames.add('you');
-        }
+    for (const split of exp.splits || []) {
+      const byMember = roster.resolve(split.member_id);
+      const byProfile = roster.resolve(split.profile_id);
+      const member = byMember || byProfile;
+      if (!member || (byMember && byProfile && byMember !== byProfile)) {
+        allocationIssue ??= 'participants';
+        continue;
       }
+      const personId = roster.key(member);
+      involvedMemberKeys.add(personId);
+      const name = member.display_name?.trim().toLowerCase();
+      if (name && name !== 'you') involvedMemberNames.add(name);
+      const amount = split.amount ?? split.share_amount;
+      if (amount == null || !Number.isSafeInteger(amount) || amount < 0 || shares.has(personId)) {
+        allocationIssue ??= 'participants';
+        continue;
+      }
+      shares.set(personId, amount);
     }
+    if (involvedMemberKeys.has(VIEWER_KEY)) involvedMemberNames.add('you');
+    const isMyExpense = !allocationIssue && payerKey === VIEWER_KEY;
+    const mySharePaise = roster.viewer && !allocationIssue ? shares.get(VIEWER_KEY) ?? 0 : null;
 
     items.push({
       id: exp.id || `${t.id}-${Math.random()}`,
@@ -175,7 +204,9 @@ export function analyzeTripExpenses(
       isMyExpense,
       currency: t.currency || userCurrency,
       mySharePaise,
-      allocationIssue: exp.allocationIssue,
+      allocationIssue,
+      payerKey,
+      participantShares: Array.from(shares, ([personId, amountPaise]) => ({ personId, amountPaise })),
       syncState: exp.syncState,
       splits: exp.splits || [],
       involvedMemberKeys: Array.from(involvedMemberKeys),

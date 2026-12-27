@@ -16,11 +16,13 @@ import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { extractPaymentFromScreenshot } from '../services/receiptOcr';
+import { AmountChoices, scannedAmount } from '../services/receiptAmountReview';
 import { useTheme } from '../theme/useThemeStore';
 import { useResponsive } from '../theme/responsive';
 
 export interface ScannedBillResult {
   amount: string;
+  amountChoicesPaise?: AmountChoices;
   description: string;
   category: string;
   paymentMode: 'upi' | 'cash' | 'other';
@@ -134,11 +136,7 @@ export default function BillScannerModal({
 
       const { parsed } = await extractPaymentFromScreenshot(uri);
 
-      let amountStr = '';
-      if (parsed.amountPaise) {
-        const rupees = parsed.amountPaise / 100;
-        amountStr = rupees % 1 === 0 ? rupees.toString() : rupees.toFixed(2);
-      }
+      const { amount, amountChoicesPaise } = scannedAmount(parsed);
 
       let desc = '';
       if (parsed.receiverName) {
@@ -152,7 +150,8 @@ export default function BillScannerModal({
       }
 
       const result: ScannedBillResult = {
-        amount: amountStr,
+        amount,
+        amountChoicesPaise,
         description: desc,
         category: parsed.suggestedCategory || 'Food',
         paymentMode: parsed.app !== 'unknown' || parsed.receiverVpa || parsed.upiTxnId ? 'upi' : 'cash',
@@ -171,6 +170,7 @@ export default function BillScannerModal({
         closeAndNavigateToSharedPayment({
           imageUri: uri,
           amount: result.amount,
+          ...(amountChoicesPaise ? { amountChoices: amountChoicesPaise.join(',') } : {}),
           description: result.description,
           category: result.category,
           receiverName: parsed.receiverName || '',

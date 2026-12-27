@@ -2,6 +2,9 @@ import { describe, expect, jest, test } from '@jest/globals';
 import type { Expense, TripMember } from '../src/types/database';
 import { analyzeTripExpenses } from '../src/services/expenseAggregator';
 
+// The trip store imports map services. These ledger tests run without a native device.
+jest.mock('react-native', () => ({ Platform: { OS: 'ios' }, Linking: {} }));
+jest.mock('expo-location', () => ({}));
 jest.mock('../src/lib/storage', () => ({ AppStorage: { getItem: async () => null } }));
 jest.mock('../src/lib/supabase', () => ({ isSupabaseConfigured: false }));
 jest.mock('../src/features/auth/useAuthStore', () => ({}));

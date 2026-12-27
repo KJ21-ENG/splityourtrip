@@ -1,6 +1,6 @@
 import PrivateImage from '../../src/components/PrivateImage';
 import ExpenseDirectory from '../../src/components/ExpenseDirectory';
-import { searchContacts } from '../../src/services/contactSearch';
+import { includesContact, contactRows } from '../../src/services/contactSearch';
 import { tripLinkPath } from '../../src/services/tripLinks';
 import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
@@ -27,7 +27,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { useAuthStore } from '../../src/features/auth/useAuthStore';
 import { useTripStore, Trip } from '../../src/features/trips/useTripStore';
-import { useContactsStore, normalizePhone } from '../../src/features/contacts/useContactsStore';
+import { useContactsStore, type FriendContact } from '../../src/features/contacts/useContactsStore';
 import { useTheme } from '../../src/theme/useThemeStore';
 import { scaleFont, moderateScale, isSmallDevice } from '../../src/theme/responsive';
 import { LinearGradient } from '../../src/components/common/LinearGradient';
@@ -58,7 +58,7 @@ export default function MyTripsScreen() {
   const [joinModalVisible, setJoinModalVisible] = useState(false);
   const [createStep, setCreateStep] = useState<'details' | 'members'>('details');
   const [createdTrip, setCreatedTrip] = useState<Trip | null>(null);
-  const [createdTripMembers, setCreatedTripMembers] = useState<{ id: string; name: string; phone?: string | null; isGuest?: boolean }[]>([]);
+  const [createdTripMembers, setCreatedTripMembers] = useState<{ id: string; name: string; phone?: string | null; profileId?: string | null; contactId?: string; isGuest?: boolean }[]>([]);
   const [newTripName, setNewTripName] = useState('');
   const [newTripImage, setNewTripImage] = useState<string | null>(null);
   const [newTripDescription, setNewTripDescription] = useState('');
@@ -222,6 +222,7 @@ export default function MyTripsScreen() {
         setCreatedTripMembers([
           {
             id: userId || 'admin',
+            profileId: userId,
             name: `${userName} (You)`,
             phone: profile?.phone_number || null,
             isGuest: false,
@@ -259,6 +260,7 @@ export default function MyTripsScreen() {
           {
             id: added.id,
             name: added.display_name,
+            profileId: added.profile_id || added.user_id,
             phone: added.phone_number,
             isGuest: true,
           },
@@ -275,7 +277,7 @@ export default function MyTripsScreen() {
     }
   };
 
-  const handleAddContactMember = async (contact: any) => {
+  const handleAddContactMember = async (contact: FriendContact) => {
     if (!createdTrip) return;
     setAddingMemberId(contact.id);
     try {
@@ -292,8 +294,10 @@ export default function MyTripsScreen() {
           {
             id: added.id,
             name: added.display_name,
+            profileId: added.profile_id || added.user_id,
             phone: added.phone_number,
             isGuest: added.is_guest,
+            contactId: contact.id,
           },
         ]);
       }
@@ -321,7 +325,7 @@ export default function MyTripsScreen() {
     }
   };
 
-  const filteredContacts = useMemo(() => searchContacts(contacts,deviceContacts,contactSearch).slice(0,30),[contacts,deviceContacts,contactSearch]);
+  const filteredContacts = useMemo(() => contactRows(contacts,deviceContacts,contactSearch).slice(0,30),[contacts,deviceContacts,contactSearch]);
 
   const handleJoinTrip = async () => {
     const rawCode = inviteCode.trim();
@@ -964,12 +968,8 @@ export default function MyTripsScreen() {
 
                     {/* Contact Rows */}
                     {filteredContacts.map(contact => {
-                      const isAlreadyAdded = createdTripMembers.some(
-                        m =>
-                          m.name.toLowerCase() === contact.name.toLowerCase() ||
-                          (contact.cleanPhone &&
-                            m.phone &&
-                            normalizePhone(m.phone) === contact.cleanPhone)
+                      const isAlreadyAdded = createdTripMembers.some(m => m.contactId === contact.id ||
+                        includesContact({ id: m.id, profile_id: m.profileId || undefined, phone_number: m.phone }, contact)
                       );
                       const isAddingThis = addingMemberId === contact.id;
 
@@ -1006,7 +1006,7 @@ export default function MyTripsScreen() {
                               style={[styles.contactRowPhone, { color: colors.textSecondary }]}
                               numberOfLines={1}
                             >
-                              {contact.phoneNumber || 'Phone contact'}
+                              {contact.displayHint || contact.phoneNumber || 'Phone contact'}
                             </Text>
                           </View>
 

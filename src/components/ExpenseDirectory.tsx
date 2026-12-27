@@ -16,7 +16,7 @@ import { useContactsStore, FriendContact } from '../features/contacts/useContact
 import { useTripStore } from '../features/trips/useTripStore';
 import { useAuthStore } from '../features/auth/useAuthStore';
 import { ledgerKind } from '../services/tripIdentity';
-import { searchContacts } from '../services/contactSearch';
+import { contactRows } from '../services/contactSearch';
 import { formatCurrencyAmount, getUserCurrencyPreference } from '../services/currency';
 import {
   computeDirectorySummary,
@@ -282,7 +282,7 @@ export default function ExpenseDirectory({
     }
 
     if (filter === 'All' || filter === 'Friends') {
-      for (const f of searchContacts(contacts, deviceContacts, query)) {
+      for (const f of contactRows(contacts, deviceContacts, query)) {
         const bal = f.netBalancePaise || 0;
         const toGet =
           f.owedToYouPaise !== undefined ? f.owedToYouPaise : bal > 0 ? bal : 0;
@@ -294,7 +294,7 @@ export default function ExpenseDirectory({
           key: 'person:' + f.id,
           name: f.name,
           photo: f.avatarUrl,
-          detail: [f.defaultTripId ? 'Friend' : 'Contact', f.phoneNumber]
+          detail: f.displayHint || [f.defaultTripId ? 'Friend' : 'Contact', f.phoneNumber]
             .filter(Boolean)
             .join(' · '),
           icon: 'person-outline',
@@ -569,15 +569,9 @@ export default function ExpenseDirectory({
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.actionsStrip}
           >
-            {filter === 'Friends' ? (
-              quickChip('Manage & settle', () => router.push('/(tabs)/friends'), 'swap-horizontal-outline')
-            ) : (
-              <>
-                {quickChip('Group', () => create('group'), 'add')}
-                {quickChip('Trip', () => create('trip'), 'add')}
-                {quickChip('Join code', join, 'key-outline')}
-              </>
-            )}
+            {quickChip('Group', () => create('group'), 'add')}
+            {quickChip('Trip', () => create('trip'), 'add')}
+            {quickChip('Join code', join, 'key-outline')}
             {!hasPermission &&
               (filter === 'Friends' || !!query) &&
               quickChip('Allow contacts', () => void initContacts(true), 'people-outline')}

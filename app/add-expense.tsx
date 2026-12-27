@@ -1,4 +1,6 @@
-import { searchContacts } from '../src/services/contactSearch';
+import { useIsFocused } from '@react-navigation/native';
+import { creationRoute, type CreationSheet } from '../src/services/creationRoute';
+import { expenseContacts, contactRows } from '../src/services/contactSearch';
 import { ledgerKind } from '../src/services/tripIdentity';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
@@ -92,7 +94,8 @@ export default function AddExpenseScreen() {
   const [friendsVisibleCount, setFriendsVisibleCount] = useState(PAGE_SIZE);
 
   // Inline "Create New Trip" Modal
-  const [showCreateTripModal, setShowCreateTripModal] = useState(false);
+  const focused = useIsFocused();
+  const [sheet, setSheet] = useState<CreationSheet>(null);
   const [newTripName, setNewTripName] = useState('');
   const [newTripBudget, setNewTripBudget] = useState('');
   const [newTripLocation, setNewTripLocation] = useState<SavedLocationMeta | null>(null);
@@ -100,7 +103,6 @@ export default function AddExpenseScreen() {
   const [creatingTrip, setCreatingTrip] = useState(false);
 
   // Inline "Add Contact" Modal
-  const [showAddContactModal, setShowAddContactModal] = useState(false);
   const [newContactName, setNewContactName] = useState('');
   const [newContactPhone, setNewContactPhone] = useState('');
   const [creatingContact, setCreatingContact] = useState(false);
@@ -115,12 +117,22 @@ export default function AddExpenseScreen() {
   }, [user?.id]);
 
   // Handle direct query parameters (e.g. ?tripId=..., ?tripName=..., ?amount=..., or ?action=new-trip)
-  const handledActionRef = useRef(false);
+  const handledActionRef = useRef<string | null>(null);
   useEffect(() => {
-    if (handledActionRef.current) return;
+    const route = creationRoute(focused, handledActionRef.current, action, tripId, tripName);
+    if (!focused) {
+      setSheet(null);
+      setShowTripLocPicker(false);
+      return;
+    }
+    if (!route.handle) return;
+    if (route.sheet || !tripName) {
+      setShowTripLocPicker(false);
+      setSheet(route.sheet);
+    }
 
     if (tripId) {
-      handledActionRef.current = true;
+      handledActionRef.current = route.key;
       router.replace({
         pathname: '/trip/[id]/add',
         params: { id: tripId, ...prefillParams },
@@ -134,7 +146,7 @@ export default function AddExpenseScreen() {
         trips.find(t => t.name.toLowerCase().trim() === targetName) ||
         trips.find(t => t.name.toLowerCase().includes(targetName));
       if (matchedTrip) {
-        handledActionRef.current = true;
+        handledActionRef.current = route.key;
         router.replace({
           pathname: '/trip/[id]/add',
           params: { id: matchedTrip.id, ...prefillParams },
@@ -144,16 +156,11 @@ export default function AddExpenseScreen() {
       setSearchQuery(tripName);
     }
 
-    if (action === 'new-trip') {
-      handledActionRef.current = true;
-      setActiveTab('trips');
-      setShowCreateTripModal(true);
-    } else if (action === 'new-contact') {
-      handledActionRef.current = true;
-      setActiveTab('friends');
-      setShowAddContactModal(true);
+    if (route.sheet) {
+      setActiveTab(route.sheet === 'new-trip' ? 'trips' : 'friends');
     }
-  }, [action, tripId, tripName, trips, prefillParams]);
+    if (route.sheet || !tripName) handledActionRef.current = route.key;
+  }, [focused, action, tripId, tripName, trips, prefillParams]);
 
   // Filtered group trips
   const groupTripsOnly = useMemo(() => {
@@ -177,31 +184,9 @@ export default function AddExpenseScreen() {
     [filteredTrips, tripsVisibleCount]
   );
 
-  // Deduplicated contacts with pending settlements prioritized
-  const sortedContacts = useMemo(() => {
-    const seen = new Set<string>();
-    const pendingList: FriendContact[] = [];
-    const regularList: FriendContact[] = [];
+  const sortedContacts = useMemo(() => expenseContacts(contacts), [contacts]);
 
-    for (const c of contacts) {
-      const cleanPhone = (c.cleanPhone || c.phoneNumber || '').trim();
-      const key = cleanPhone || c.name.toLowerCase().trim();
-      if (seen.has(key)) continue;
-      seen.add(key);
-
-      const net = c.netBalancePaise || 0;
-      if (net !== 0) {
-        pendingList.push(c);
-      } else {
-        regularList.push(c);
-      }
-    }
-
-    pendingList.sort((a, b) => Math.abs(b.netBalancePaise || 0) - Math.abs(a.netBalancePaise || 0));
-    return [...pendingList, ...regularList];
-  }, [contacts]);
-
-  const filteredContacts = useMemo(()=>searchQuery.trim() ? searchContacts(contacts,deviceContacts,searchQuery) : sortedContacts,[contacts,deviceContacts,searchQuery,sortedContacts]);
+  const filteredContacts = useMemo(()=>searchQuery.trim() ? contactRows(contacts,deviceContacts,searchQuery) : sortedContacts,[contacts,deviceContacts,searchQuery,sortedContacts]);
 
   const paginatedContacts = useMemo(
     () => filteredContacts.slice(0, friendsVisibleCount),
@@ -301,7 +286,7 @@ export default function AddExpenseScreen() {
           : null
       );
       if (created) {
-        setShowCreateTripModal(false);
+        setSheet(null);
         setNewTripName('');
         setNewTripBudget('');
         setNewTripLocation(null);
@@ -330,7 +315,7 @@ export default function AddExpenseScreen() {
       );
       const targetTrip = await findOrCreateFriendSplitTrip(friend);
       if (targetTrip) {
-        setShowAddContactModal(false);
+        setSheet(null);
         setNewContactName('');
         setNewContactPhone('');
         router.replace({
@@ -586,7 +571,7 @@ export default function AddExpenseScreen() {
                   borderColor: isDark ? '#0369A1' : '#BAE6FD',
                 },
               ]}
-              onPress={() => setShowCreateTripModal(true)}
+              onPress={() => setSheet('new-trip')}
               activeOpacity={0.8}
             >
               <View style={[styles.bannerIcon, { backgroundColor: '#0284C7' }]}>
@@ -669,7 +654,7 @@ export default function AddExpenseScreen() {
                   borderColor: isDark ? '#7C3AED' : '#E9D5FF',
                 },
               ]}
-              onPress={() => setShowAddContactModal(true)}
+              onPress={() => setSheet('new-contact')}
               activeOpacity={0.8}
             >
               <View style={[styles.bannerIcon, { backgroundColor: '#7C3AED' }]}>
@@ -745,7 +730,7 @@ export default function AddExpenseScreen() {
                     {friend.name}
                   </Text>
                   <Text style={[styles.itemDetail, { color: colors.textSecondary }]}>
-                    {friend.phoneNumber || 'Contact'}
+                    {friend.displayHint || friend.phoneNumber || 'Contact'}
                   </Text>
                 </View>
 
@@ -781,11 +766,12 @@ export default function AddExpenseScreen() {
       )}
 
       {/* CREATE NEW TRIP MODAL */}
-      <DraggableBottomSheet
-        visible={showCreateTripModal}
-        onClose={() => setShowCreateTripModal(false)}
+      {focused && sheet === 'new-trip' && <DraggableBottomSheet
+        visible
+        onClose={() => setSheet(null)}
         maxHeight="75%"
         sheetStyle={{
+          maxWidth: 640, width: '100%', alignSelf: 'center',
           paddingBottom: Math.max(insets.bottom, 20) + 16,
           paddingHorizontal: 20,
         }}
@@ -800,7 +786,7 @@ export default function AddExpenseScreen() {
                   Enter trip name to add expense right away
                 </Text>
               </View>
-              <TouchableOpacity onPress={() => setShowCreateTripModal(false)}>
+              <TouchableOpacity onPress={() => setSheet(null)}>
                 <Ionicons name="close" size={22} color={colors.textMuted} />
               </TouchableOpacity>
             </View>
@@ -909,9 +895,9 @@ export default function AddExpenseScreen() {
                 )}
               </TouchableOpacity>
             </View>
-      </DraggableBottomSheet>
+      </DraggableBottomSheet>}
 
-      {showTripLocPicker && (
+      {focused && sheet === 'new-trip' && showTripLocPicker && (
         <LocationPickerModal
           visible={showTripLocPicker}
           onClose={() => setShowTripLocPicker(false)}
@@ -931,11 +917,12 @@ export default function AddExpenseScreen() {
       )}
 
       {/* ADD CONTACT MODAL */}
-      <DraggableBottomSheet
-        visible={showAddContactModal}
-        onClose={() => setShowAddContactModal(false)}
+      {focused && sheet === 'new-contact' && <DraggableBottomSheet
+        visible
+        onClose={() => setSheet(null)}
         maxHeight="82%"
         sheetStyle={{
+          maxWidth: 640, width: '100%', alignSelf: 'center',
           paddingBottom: Math.max(insets.bottom, 20) + 16,
           paddingHorizontal: 20,
         }}
@@ -950,7 +937,7 @@ export default function AddExpenseScreen() {
                   Split expenses 1-on-1 with this friend
                 </Text>
               </View>
-              <TouchableOpacity onPress={() => setShowAddContactModal(false)}>
+              <TouchableOpacity onPress={() => setSheet(null)}>
                 <Ionicons name="close" size={22} color={colors.textMuted} />
               </TouchableOpacity>
             </View>
@@ -1015,7 +1002,7 @@ export default function AddExpenseScreen() {
                 )}
               </TouchableOpacity>
             </View>
-      </DraggableBottomSheet>
+      </DraggableBottomSheet>}
     </View>
   );
 }

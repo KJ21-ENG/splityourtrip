@@ -1,4 +1,4 @@
-import { searchContacts } from '../services/contactSearch';
+import { contactRows } from '../services/contactSearch';
 import { ledgerKind } from '../services/tripIdentity';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
@@ -130,7 +130,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   }, [loadingMoreTrips, tripsVisibleCount, filteredTrips.length]);
 
   // Filtered friends for picker
-  const filteredFriends = useMemo(()=>searchContacts(contacts,deviceContacts,searchQuery),[contacts,deviceContacts,searchQuery]);
+  const filteredFriends = useMemo(()=>contactRows(contacts,deviceContacts,searchQuery),[contacts,deviceContacts,searchQuery]);
 
   const paginatedFriends = useMemo(
     () => filteredFriends.slice(0, friendsVisibleCount),
@@ -932,7 +932,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                           )}
                         </View>
                         <Text style={[styles.itemSubtitle, { color: colors.textSecondary }]}>
-                          {friend.phoneNumber || 'Contact'}
+                          {friend.displayHint || friend.phoneNumber || 'Contact'}
                         </Text>
                       </View>
 

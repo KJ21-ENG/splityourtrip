@@ -1,3 +1,4 @@
+import { includesContact, contactRows } from '../../../src/services/contactSearch';
 import PrivateImage from '../../../src/components/PrivateImage';
 import React, { useState, useEffect, useMemo } from 'react';
 import {
@@ -622,7 +623,7 @@ export default function TripSettingsScreen() {
     if (!id || !member || isLinking) return;
     setIsLinking(true);
     try {
-      await linkGuestWithContact({
+      const linked = await linkGuestWithContact({
         tripId: id,
         guestMemberId: member.id,
         guestName: member.display_name,
@@ -633,11 +634,15 @@ export default function TripSettingsScreen() {
           profileId: contactData.profileId || null,
         },
       });
+      if (!linked) {
+        Alert.alert('Could not link contact', 'Refresh the member list and select an unlinked guest.');
+        return;
+      }
       setLinkModalVisible(false);
       setLinkingMember(null);
       setLinkManualPhone('');
       setLinkDbResult(null);
-      Alert.alert('Member Linked', `Member "${member.display_name}" is now linked in the database.`);
+      Alert.alert('Member Linked', `Member "${member.display_name}" is now linked to this contact.`);
     } catch (e: any) {
       Alert.alert('Error', e?.message || 'Failed to link member.');
     } finally {
@@ -648,33 +653,14 @@ export default function TripSettingsScreen() {
   const isEmojiImage = imageUrl?.startsWith('emoji:');
   const emojiValue = isEmojiImage ? imageUrl?.replace('emoji:', '') : '✈️';
 
-  // Filter contacts for Add Member modal
-  const filteredContacts = useMemo(() => {
-    const q = addMemberSearch.trim().toLowerCase();
-    const qDigits = q.replace(/[^0-9]/g, '');
-    if (!q) return storeContacts.slice(0, 30);
-    return storeContacts
-      .filter(c => {
-        const nameMatch = c.name.toLowerCase().includes(q);
-        const phoneMatch = c.phoneNumber ? c.phoneNumber.includes(qDigits.length > 0 ? qDigits : q) : false;
-        return nameMatch || phoneMatch;
-      })
-      .slice(0, 30);
-  }, [storeContacts, addMemberSearch]);
-
-  // Filter contacts for Link modal
-  const filteredLinkContacts = useMemo(() => {
-    const q = linkSearchQuery.trim().toLowerCase();
-    const qDigits = q.replace(/[^0-9]/g, '');
-    if (!q) return storeContacts.slice(0, 30);
-    return storeContacts
-      .filter(c => {
-        const nameMatch = c.name.toLowerCase().includes(q);
-        const phoneMatch = c.phoneNumber ? c.phoneNumber.includes(qDigits.length > 0 ? qDigits : q) : false;
-        return nameMatch || phoneMatch;
-      })
-      .slice(0, 30);
-  }, [storeContacts, linkSearchQuery]);
+  const filteredContacts = useMemo(
+    () => contactRows(storeContacts, [], addMemberSearch).slice(0, 30),
+    [storeContacts, addMemberSearch]
+  );
+  const filteredLinkContacts = useMemo(
+    () => contactRows(storeContacts, [], linkSearchQuery).slice(0, 30),
+    [storeContacts, linkSearchQuery]
+  );
 
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
@@ -1678,10 +1664,7 @@ export default function TripSettingsScreen() {
                     Phone Contacts ({filteredContacts.length})
                   </Text>
                   {filteredContacts.map(c => {
-                    const alreadyAdded = tripMembers.some(
-                      m => (c.profileId && m.profile_id === c.profileId) ||
-                           (c.phoneNumber && m.phone_number && m.phone_number.includes(c.phoneNumber.replace(/[^0-9]/g, '').slice(-10)))
-                    );
+                    const alreadyAdded = tripMembers.some(m => includesContact(m, c));
 
                     return (
                       <View
@@ -1698,9 +1681,9 @@ export default function TripSettingsScreen() {
                         </View>
                         <View style={{ flex: 1 }}>
                           <Text style={[styles.contactRowName, { color: colors.text }]} allowFontScaling={false}>{c.name}</Text>
-                          {c.phoneNumber && (
+                          {(c.displayHint || c.phoneNumber) && (
                             <Text style={{ fontSize: scaleFont(11), color: colors.textSecondary }} allowFontScaling={false}>
-                              {c.phoneNumber}
+                              {c.displayHint || c.phoneNumber}
                             </Text>
                           )}
                         </View>
@@ -1986,9 +1969,9 @@ export default function TripSettingsScreen() {
                   </View>
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.contactRowName, { color: colors.text }]} allowFontScaling={false}>{c.name}</Text>
-                    {c.phoneNumber && (
+                    {(c.displayHint || c.phoneNumber) && (
                       <Text style={{ fontSize: scaleFont(11), color: colors.textSecondary }} allowFontScaling={false}>
-                        {c.phoneNumber}
+                        {c.displayHint || c.phoneNumber}
                       </Text>
                     )}
                   </View>

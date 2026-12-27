@@ -1,3 +1,4 @@
+import { uploadedPaymentProof } from './settlementLink';
 import { AppState, Platform } from 'react-native';
 import {accountEpoch,accountId,onAccountChange} from '../lib/accountScope';
 import { AppStorage } from '../lib/storage';
@@ -223,8 +224,9 @@ class ChatOutboxManager {
   /**
    * Adds an outgoing message to the persistent outbox and triggers immediate queue processing
    */
-  public async enqueue(item: OutboxMessageItem): Promise<void> {
-    if(!accountId()||item.senderId!==accountId())return;
+  public async enqueue(item: OutboxMessageItem): Promise<boolean> {
+    if(!accountId()||item.senderId!==accountId())return false;
+    const epoch = accountEpoch();
     const existingIndex = this.queue.findIndex(i => i.id === item.id);
     if (existingIndex >= 0) {
       this.queue[existingIndex] = { ...this.queue[existingIndex], ...item };
@@ -232,9 +234,11 @@ class ChatOutboxManager {
       this.queue.push(item);
     }
     await this.saveQueue();
+    if (epoch !== accountEpoch()) return false;
     this.retryAttempt = 0;
     this.stopRetryHeartbeat();
     this.processQueue();
+    return true;
   }
 
   /**
@@ -315,6 +319,8 @@ class ChatOutboxManager {
               uploadedUrl = await uploadAudioToSupabase(currentItem.tripId, localUri);
             }
 
+            if (epoch !== accountEpoch()) return;
+            if (this.getItem(item.id) !== currentItem) continue;
             if (uploadedUrl) {
               currentItem.mediaData.remoteUrl = uploadedUrl;
               await this.saveQueue();
@@ -327,6 +333,8 @@ class ChatOutboxManager {
               break;
             }
           } catch (uploadErr: any) {
+            if (epoch !== accountEpoch()) return;
+            if (this.getItem(item.id) !== currentItem) continue;
             console.warn(`[Outbox] Media upload error for ${currentItem.id}:`, uploadErr?.message);
             currentItem.status = 'queued';
             currentItem.retryCount = (currentItem.retryCount || 0) + 1;
@@ -352,7 +360,12 @@ class ChatOutboxManager {
 
           // Build database payload string
           let fullPayload = currentItem.text.trim();
-          if (currentItem.mediaData) {
+          const payment = remoteMediaUrl && currentItem.payload
+            ? uploadedPaymentProof(currentItem.payload, remoteMediaUrl)
+            : undefined;
+          if (payment) {
+            fullPayload = JSON.stringify({ ...payment, chat_type: currentItem.chatType, is_seen: false });
+          } else if (currentItem.mediaData) {
             fullPayload = JSON.stringify({
               type: currentItem.mediaData.type,
               text: currentItem.text.trim() || (
@@ -389,6 +402,7 @@ class ChatOutboxManager {
             });
 
             if(epoch!==accountEpoch())return;
+            if (this.getItem(item.id) !== currentItem) continue;
             if (insertErr) {
               const isNetworkError =
                 insertErr.message?.includes('Network') ||
@@ -407,10 +421,20 @@ class ChatOutboxManager {
               }
             }
 
-            // Also insert into messages table if applicable
+            // If a retry encounters a duplicate, require the exact sender and
+            // ledger before treating it as an already delivered message.
+            const previouslyStored = async (table: string) => {
+              const { data, error } = await client.from(table).select('id')
+                .eq('trip_id', currentItem.tripId).eq('sender_id', currentItem.senderId)
+                .eq('id', currentItem.id).maybeSingle();
+              return !error && data?.id === currentItem.id;
+            };
+            let previouslySent = insertErr?.code === '23505' && await previouslyStored('trip_messages');
+            if (epoch !== accountEpoch()) return;
+            let fallbackSent = false;
             try {
               const dbMsgType = currentItem.type === 'expense' ? 'expense' : (currentItem.type === 'image' ? 'image' : 'text');
-              await client.from('messages').insert({
+              const { error: fallbackError } = await client.from('messages').insert({
                 id: currentItem.id,
                 trip_id: currentItem.tripId,
                 sender_id: currentItem.senderId && currentItem.senderId !== 'local_user' ? currentItem.senderId : null,
@@ -421,19 +445,35 @@ class ChatOutboxManager {
                   is_group: currentItem.chatType === 'group',
                 },
               });
+              fallbackSent = !fallbackError;
+              if (fallbackError?.code === '23505' && epoch === accountEpoch()) {
+                previouslySent ||= await previouslyStored('messages');
+              }
             } catch {}
+            if (epoch !== accountEpoch()) return;
+            if (this.getItem(item.id) !== currentItem) continue;
+            if (insertErr && !fallbackSent && !previouslySent) {
+              currentItem.status = 'queued';
+              currentItem.retryCount += 1;
+              currentItem.errorMessage = insertErr.message;
+              await this.saveQueue();
+              // An individual rejected row should not block other conversations.
+              continue;
+            }
 
             // Send push notification
-            try {
-              const { sendPushNotificationToMembers } = require('./pushNotificationService');
-              sendPushNotificationToMembers(
-                currentItem.tripId,
-                currentItem.senderId,
-                currentItem.senderName,
-                currentItem.text,
-                { type: currentItem.type, messageId: currentItem.id }
-              ).catch(() => {});
-            } catch {}
+            if (!previouslySent) {
+              try {
+                const { sendPushNotificationToMembers } = require('./pushNotificationService');
+                sendPushNotificationToMembers(
+                  currentItem.tripId,
+                  currentItem.senderId,
+                  currentItem.senderName,
+                  currentItem.text,
+                  { type: currentItem.type, messageId: currentItem.id }
+                ).catch(() => {});
+              } catch {}
+            }
           }
 
           // 3. Success! Mark sent and remove from outbox
@@ -454,6 +494,8 @@ class ChatOutboxManager {
 
           await this.remove(currentItem.id);
         } catch (dbErr: any) {
+          if (epoch !== accountEpoch()) return;
+          if (this.getItem(item.id) !== currentItem) continue;
           console.warn(`[Outbox] Cloud insert error for ${currentItem.id}:`, dbErr?.message);
           currentItem.status = 'queued';
           currentItem.retryCount = (currentItem.retryCount || 0) + 1;

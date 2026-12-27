@@ -21,6 +21,12 @@ export interface TripRouteMeta {
 const TRIP_ROUTE_KEY_PREFIX = '@splityourtrip_route_meta_v1_';
 const POLL_LOCATION_KEY_PREFIX = '@splityourtrip_poll_loc_v1_';
 
+function coordinate(value: unknown, limit: number): number | null {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+  const number = Number(value);
+  return Number.isFinite(number) && Math.abs(number) <= limit ? number : null;
+}
+
 export function createRouteStopId(): string {
   return `stop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -34,8 +40,8 @@ export async function getTripRouteMeta(tripId: string): Promise<TripRouteMeta | 
     if (!parsed || typeof parsed !== 'object') return null;
     return {
       destination_location: typeof parsed.destination_location === 'string' ? parsed.destination_location : null,
-      destination_latitude: Number.isFinite(Number(parsed.destination_latitude)) ? Number(parsed.destination_latitude) : null,
-      destination_longitude: Number.isFinite(Number(parsed.destination_longitude)) ? Number(parsed.destination_longitude) : null,
+      destination_latitude: coordinate(parsed.destination_latitude, 90),
+      destination_longitude: coordinate(parsed.destination_longitude, 180),
       route_stops: Array.isArray(parsed.route_stops) ? normalizeRouteStops(parsed.route_stops) : [],
     };
   } catch {
@@ -56,25 +62,6 @@ export async function saveTripRouteMeta(tripId: string, meta: TripRouteMeta): Pr
   } catch {}
 }
 
-export async function addStopToTripRouteLocal(
-  tripId: string,
-  stop: Omit<TripRouteStop, 'id' | 'order'>
-): Promise<TripRouteStop[]> {
-  const existing = (await getTripRouteMeta(tripId)) || { route_stops: [] };
-  const stops = Array.isArray(existing.route_stops) ? [...existing.route_stops] : [];
-  const newStop: TripRouteStop = {
-    ...stop,
-    id: createRouteStopId(),
-    order: stops.length,
-  };
-  const updated = normalizeRouteStops([...stops, newStop]);
-  await saveTripRouteMeta(tripId, {
-    ...existing,
-    route_stops: updated,
-  });
-  return updated;
-}
-
 export async function savePollLocationMeta(pollKey: string, location: SavedLocationMeta): Promise<void> {
   if (!pollKey || !location?.name) return;
   try {
@@ -91,8 +78,8 @@ export async function getPollLocationMeta(pollKey: string): Promise<SavedLocatio
     if (
       !parsed ||
       typeof parsed.name !== 'string' ||
-      !Number.isFinite(Number(parsed.latitude)) ||
-      !Number.isFinite(Number(parsed.longitude))
+      coordinate(parsed.latitude, 90) === null ||
+      coordinate(parsed.longitude, 180) === null
     ) {
       return null;
     }
@@ -114,8 +101,8 @@ export function normalizeRouteStops(stops: TripRouteStop[]): TripRouteStop[] {
         s &&
         typeof s.name === 'string' &&
         s.name.trim().length > 0 &&
-        Number.isFinite(Number(s.latitude)) &&
-        Number.isFinite(Number(s.longitude))
+        coordinate(s.latitude, 90) !== null &&
+        coordinate(s.longitude, 180) !== null
     )
     .map((s, idx) => ({
       ...s,

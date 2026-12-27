@@ -20,6 +20,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DraggableBottomSheet } from './DraggableBottomSheet';
 import { useTheme } from '../theme/useThemeStore';
 import { useTripStore, findMyMember, generateUUID } from '../features/trips/useTripStore';
+import { moveIncompleteMessage } from '../services/expenseMove';
 import { useAuthStore } from '../features/auth/useAuthStore';
 import { useContactsStore, normalizePhone } from '../features/contacts/useContactsStore';
 import { useNotificationStore } from '../features/notifications/useNotificationStore';
@@ -1159,6 +1160,7 @@ export default function VoiceExpenseModal({
           });
           return true;
         }
+        Alert.alert('Move incomplete', moveIncompleteMessage);
         return false;
       } catch (err) {
         console.warn('[VoiceModal] Move expense error:', err);
@@ -1202,7 +1204,7 @@ export default function VoiceExpenseModal({
         setMessages(prev => [...prev, movedMsg]);
         speakAssistantReply(`Moved to split with ${targetName}!`);
       } else {
-        Alert.alert('Error', 'Could not move expense. Please try again.');
+        Alert.alert('Move incomplete', moveIncompleteMessage);
       }
     }
     setSelectedExpenseToChange(null);

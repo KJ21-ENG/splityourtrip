@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import * as Contacts from 'expo-contacts';
 import { Share, Linking } from 'react-native';
+import { accountEpoch } from '../../lib/accountScope';
+import { contactPhone } from '../../services/contactSearch';
 import { AppStorage } from '../../lib/storage';
 import { supabase, isSupabaseConfigured } from '../../lib/supabase';
 import { Trip, TripBalanceRow, TripMember } from '../../types/database';
@@ -9,6 +11,7 @@ export interface FriendContact {
   id: string;
   name: string;
   phoneNumber?: string;
+  displayHint?: string; // Presentation only, never used to resolve a person.
   cleanPhone?: string;
   isRegistered: boolean;
   isGuest?: boolean;
@@ -105,55 +108,10 @@ export function isSelfContact(
   if (!contact) return false;
 
   const currentId = currentUser?.id;
-  if (currentId) {
-    if (contact.profileId && contact.profileId === currentId) return true;
-    if (contact.id && contact.id === currentId) return true;
-  }
-
-  const rawUserPhone = currentUser?.phone;
-  const userPhone = rawUserPhone ? normalizePhone(rawUserPhone) : '';
-  if (userPhone && userPhone.length >= 6) {
-    const last10User = userPhone.slice(-10);
-    const cPhone1 = contact.phoneNumber ? normalizePhone(contact.phoneNumber) : '';
-    const cPhone2 = contact.cleanPhone ? normalizePhone(contact.cleanPhone) : '';
-    if (cPhone1 && (cPhone1 === userPhone || cPhone1.endsWith(last10User))) return true;
-    if (cPhone2 && (cPhone2 === userPhone || cPhone2.endsWith(last10User))) return true;
-  }
-
-  const rawCName = contact.name;
-  if (!rawCName) return false;
-  const normCName = normalizeNameForMatch(rawCName);
-  if (!normCName) return false;
-
-  const rawMyName = currentUser?.name;
-  if (rawMyName) {
-    const normMyName = normalizeNameForMatch(rawMyName);
-    if (normMyName && (normMyName === normCName || normMyName.replace(/\s+/g, '') === normCName.replace(/\s+/g, ''))) {
-      return true;
-    }
-
-    const myWords = normMyName.split(/[\s_-]+/).filter(w => w.length >= 3);
-    const cWords = normCName.split(/[\s_-]+/).filter(w => w.length >= 3);
-    if (myWords.length >= 2 && cWords.length >= 2) {
-      const matchCount = myWords.filter(mw => cWords.some(cw => cw.includes(mw) || mw.includes(cw))).length;
-      if (matchCount >= 2) return true;
-    }
-
-    if (normMyName.length >= 5 && (normCName.includes(normMyName) || normMyName.includes(normCName))) {
-      return true;
-    }
-  }
-
-  // Common user names pattern check (e.g. "mihir jariwala" or "jariwala mihir")
-  if (
-    (normCName.includes('mihir') && normCName.includes('jariwala')) ||
-    normCName === 'you' ||
-    normCName === 'personal'
-  ) {
-    return true;
-  }
-
-  return false;
+  if (currentId && (contact.profileId === currentId || contact.id === currentId)) return true;
+  if (contact.profileId) return false;
+  const phone = contactPhone(currentUser?.phone);
+  return phone.length >= 6 && phone === contactPhone(contact.phoneNumber || contact.cleanPhone);
 }
 
 // Strip emojis and non-alphanumeric characters for fuzzy root name matching
@@ -180,10 +138,14 @@ export function getUserContactsStorageKey(userId?: string | null): string {
 // In-memory mapping of device phonebook contacts (10-digit phone -> Saved Contact Name)
 export const deviceContactNamesByPhone = new Map<string, string>();
 
+let contactSession = 0;
+let manualSequence = 0;
+const initialSession = contactSession;
+const initialEpoch = accountEpoch();
 // Initialize from storage for instant sync
 AppStorage.getItem('@splityourtrip_device_contacts_name_map')
   .then(raw => {
-    if (raw) {
+    if (raw && contactSession === initialSession && accountEpoch() === initialEpoch) {
       const parsed = JSON.parse(raw);
       Object.entries(parsed).forEach(([k, v]) => {
         if (k && v) deviceContactNamesByPhone.set(k, v as string);
@@ -219,7 +181,7 @@ export function isGenericPlaceholder(name?: string | null): boolean {
 
 export function getContactNameByPhone(rawPhone?: string | null): string | null {
   if (!rawPhone) return null;
-  const norm = normalizePhone(rawPhone);
+  const norm = contactPhone(rawPhone);
   if (!norm) return null;
   const found = deviceContactNamesByPhone.get(norm);
   if (found && !isGenericPlaceholder(found)) {
@@ -238,41 +200,30 @@ export function getEffectiveContactName(options: {
 }): string {
   const { phoneNumber, contactName, displayName, profileName, fallback = 'Friend' } = options;
 
-  let myName = options.currentUserName;
-  if (!myName) {
-    try {
-      const { useAuthStore } = require('../auth/useAuthStore');
-      const auth = useAuthStore.getState();
-      myName = auth.profile?.full_name || auth.profile?.name || (auth.user as any)?.user_metadata?.full_name || (auth.user as any)?.user_metadata?.name;
-    } catch {}
-  }
-
-  const isMyName = (n?: string | null) => {
-    if (!n) return false;
-    return isSelfContact({ name: n }, { name: myName });
-  };
+  // These are labels for the current user, not evidence that two people share an identity.
+  const isPlaceholder = (value: string) => /^(you|personal)$/i.test(value.trim());
 
   // 1. Device Phonebook contact name (Saved by the user in device contacts)
   if (phoneNumber) {
     const savedPhoneName = getContactNameByPhone(phoneNumber);
-    if (savedPhoneName && savedPhoneName.trim() && !isGenericPlaceholder(savedPhoneName) && !isMyName(savedPhoneName)) {
+    if (savedPhoneName && savedPhoneName.trim() && !isGenericPlaceholder(savedPhoneName) && !isPlaceholder(savedPhoneName)) {
       return savedPhoneName.trim();
     }
   }
 
   // 2. Explicit contact name from local contacts list (if it's a real name and not self)
-  if (contactName && contactName.trim() && !isGenericPlaceholder(contactName) && !isMyName(contactName)) {
+  if (contactName && contactName.trim() && !isGenericPlaceholder(contactName) && !isPlaceholder(contactName)) {
     return contactName.trim();
   }
 
   // 3. Trip member display name (if user explicitly assigned a real nickname/name and not self)
-  if (displayName && displayName.trim() && !isGenericPlaceholder(displayName) && !isMyName(displayName)) {
+  if (displayName && displayName.trim() && !isGenericPlaceholder(displayName) && !isPlaceholder(displayName)) {
     return displayName.trim();
   }
 
   // 4. USE PROFILE NAME WHEN NO NAME IS THERE!
   // If the user has not saved this person in contacts, display their remote profile name!
-  if (profileName && profileName.trim() && !isGenericPlaceholder(profileName) && !isMyName(profileName)) {
+  if (profileName && profileName.trim() && !isGenericPlaceholder(profileName) && !isPlaceholder(profileName)) {
     return profileName.trim();
   }
 
@@ -284,11 +235,11 @@ export function getEffectiveContactName(options: {
     return phoneNumber.trim();
   }
 
-  if (fallback && !isMyName(fallback)) {
+  if (fallback && !isPlaceholder(fallback)) {
     return fallback;
   }
 
-  return (profileName && !isMyName(profileName)) ? profileName.trim() : 'Friend';
+  return (profileName && !isPlaceholder(profileName)) ? profileName.trim() : 'Friend';
 }
 
 let activeFriendsChannel: any = null;
@@ -305,8 +256,6 @@ export const debouncedFetchFriendsSummary = (userId?: string, delayMs = 1500) =>
     Promise.resolve(useContactsStore.getState().fetchFriendsSummary(userId)).catch(() => {});
   }, delayMs);
 };
-
-let contactSession = 0;
 
 export const useContactsStore = create<ContactsState>((set, get) => ({
   contacts: [],
@@ -328,6 +277,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
     set({
       contacts: [],
       deviceContacts: [],
+      hasPermission: false,
       friendsSummary: {
         totalOwedToYouPaise: 0,
         totalYouOwePaise: 0,
@@ -340,11 +290,12 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
 
   fetchFriendsSummary: async (userId?: string) => {
     const session = contactSession;
+    const epoch = accountEpoch();
     try {
       const { useAuthStore } = require('../auth/useAuthStore');
       const authState = useAuthStore.getState();
       const targetId = userId || authState.user?.id || authState.profile?.id;
-      const active = () => session === contactSession && useAuthStore.getState().user?.id === targetId;
+      const active = () => session === contactSession && epoch === accountEpoch() && useAuthStore.getState().user?.id === targetId;
       if (!targetId || !active()) return get().friendsSummary;
 
       let myUserName: string | null = null;
@@ -388,43 +339,21 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
       const existing = get().contacts;
       const apiFriends = summaryRes.friends || [];
       const seenIds = new Set<string>();
-      const seenPhones = new Set<string>();
-      const seenNames = new Set<string>();
       const merged: FriendContact[] = [];
-
-      const cleanUserPhone = myUserPhone ? normalizePhone(myUserPhone) : '';
 
       // 1. Add API friends (which only contains people with shared trips/splits/messages)
       for (const f of apiFriends) {
         if (isSelfContact(f, { id: targetId, name: myUserName, phone: myUserPhone })) continue;
 
         const normPhone = f.cleanPhone || normalizePhone(f.phoneNumber);
-        const cleanName = f.name.trim().toLowerCase();
-
-        // Find existing matching contact to preserve details like avatar or phone
-        const existingMatch = existing.find(e =>
-          (f.id && e.id === f.id) ||
-          (f.profileId && e.profileId === f.profileId) ||
-          (normPhone && !e.profileId && !f.profileId &&
-            (e.cleanPhone === normPhone || normalizePhone(e.phoneNumber) === normPhone))
-        );
-
-        // Resolve Contact Name: device contact name > f.name (from API) > existing contact name (if not self and not placeholder)
-        const savedContactName = normPhone ? deviceContactNamesByPhone.get(normPhone) : null;
-        const isFMyName = myUserName && normalizeNameForMatch(f.name) === normalizeNameForMatch(myUserName);
-        const safeFName = (!isFMyName && !isGenericPlaceholder(f.name)) ? f.name : null;
-
-        const isExistingMyName = myUserName && existingMatch?.name && normalizeNameForMatch(existingMatch.name) === normalizeNameForMatch(myUserName);
-        const safeExistingName = (!isExistingMyName && existingMatch?.name && !isGenericPlaceholder(existingMatch.name)) ? existingMatch.name : null;
-
-        const resolvedName = savedContactName || safeFName || safeExistingName || (f.profileId ? 'Friend' : f.name);
-
-        const canonicalId = f.profileId || f.id || existingMatch?.id || `friend_${cleanName}`;
+        const canonicalId = f.profileId || f.id;
+        if (!canonicalId) continue;
+        const existingMatch = existing.find(e => (e.profileId || e.id) === canonicalId);
+        const savedContactName = getContactNameByPhone(f.phoneNumber || f.cleanPhone);
+        const resolvedName = savedContactName || (!isGenericPlaceholder(f.name) && f.name) ||
+          existingMatch?.name || f.name || 'Friend';
         if (!seenIds.has(canonicalId)) {
           seenIds.add(canonicalId);
-          seenNames.add(cleanName);
-          if (normPhone) seenPhones.add(normPhone);
-
           merged.push({
             ...existingMatch,
             ...f,
@@ -444,21 +373,10 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
       // 2. Preserve manually added friends that haven't synced to backend yet
       for (const c of existing) {
         if (!c.id?.startsWith('manual_')) continue;
-        const cleanName = c.name.trim().toLowerCase();
-        const normPhone = c.cleanPhone || normalizePhone(c.phoneNumber);
-        const canonicalId = c.id;
-
-        const isAlreadyAdded =
-          seenIds.has(canonicalId) ||
-          (!normPhone && seenNames.has(cleanName)) ||
-          (normPhone && seenPhones.has(normPhone));
-
-        if (!isAlreadyAdded) {
-          seenIds.add(canonicalId);
-          seenNames.add(cleanName);
-          if (normPhone) seenPhones.add(normPhone);
-          merged.push(c);
-        }
+        const id = c.profileId || c.id;
+        if (seenIds.has(id) || isSelfContact(c, { id: targetId, phone: myUserPhone })) continue;
+        seenIds.add(id);
+        merged.push(c);
       }
 
       // Re-sort: Unseen messages on top, then highest pending settlements!
@@ -525,6 +443,10 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
             a.youOwePaise !== b.youOwePaise ||
             a.netBalancePaise !== b.netBalancePaise ||
             a.name !== b.name ||
+            a.phoneNumber !== b.phoneNumber ||
+            a.cleanPhone !== b.cleanPhone ||
+            a.profileId !== b.profileId ||
+            a.avatarUrl !== b.avatarUrl ||
             a.defaultTripId !== b.defaultTripId ||
             (a.unseenMessagesCount || 0) !== (b.unseenMessagesCount || 0)
           ) {
@@ -544,7 +466,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
 
       return newTotals;
     } catch (err: any) {
-      if (session !== contactSession) return get().friendsSummary;
+      if (session !== contactSession || epoch !== accountEpoch()) return get().friendsSummary;
       console.log('fetchFriendsSummary notice:', err?.message);
       set({ isLoading: false });
       return get().friendsSummary;
@@ -552,6 +474,9 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
   },
 
   initContacts: async (force = false) => {
+    const session = contactSession;
+    const epoch = accountEpoch();
+    const active = () => session === contactSession && epoch === accountEpoch();
     // Avoid redundant expensive contact scanning if already synced in the last 2 minutes
     const lastSync = get().lastSyncedAt;
     const isRecent = lastSync && Date.now() - new Date(lastSync).getTime() < 120000;
@@ -564,6 +489,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
       let granted = false;
       try {
         const { status: existingStatus } = await withTimeout(Contacts.getPermissionsAsync(), 3000);
+        if (!active()) return;
         granted = existingStatus === 'granted';
 
         // ONLY prompt the user if they explicitly initiated an action (force = true)
@@ -576,6 +502,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
         granted = false;
       }
 
+      if (!active()) return;
       set({ hasPermission: granted });
 
       // If user denied or has not granted permission, exit safely without crashing
@@ -601,32 +528,33 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
         console.log('[useContactsStore] getContactsAsync notice:', getErr?.message);
       }
 
+      if (!active()) return;
       // Map device contacts strictly into deviceContacts (for contact picker / modals)
       const mappedContacts: FriendContact[] = [];
       const seenPhones = new Set<string>();
-      const seenNames = new Set<string>();
+      const seenIds = new Set<string>();
       const nameMap: Record<string, string> = {};
 
-      for (const dc of rawDeviceContacts) {
+      for (const [index, dc] of rawDeviceContacts.entries()) {
         for (const entry of dc.phoneNumbers?.length ? dc.phoneNumbers : [{}]) {
           const phone = entry.number;
           const name = dc.name?.trim() || phone;
           if (!name) continue;
-          const norm = normalizePhone(phone);
+          const norm = contactPhone(phone);
 
           if (norm) {
             deviceContactNamesByPhone.set(norm, name);
             nameMap[norm] = name;
           }
 
-          if (norm && seenPhones.has(norm)) continue;
-          if (!norm && seenNames.has(name.toLowerCase())) continue;
-
-          if (norm) seenPhones.add(norm);
-          seenNames.add(name.toLowerCase());
+          const number = norm;
+          const id = `device_${dc.id || 'row_' + index}_${number}`;
+          if (seenIds.has(id) || (number && seenPhones.has(number))) continue;
+          seenIds.add(id);
+          if (number) seenPhones.add(number);
 
           mappedContacts.push({
-            id: `device_${dc.id || name}_${norm}`,
+            id,
             name,
             phoneNumber: phone,
             cleanPhone: norm,
@@ -639,13 +567,13 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
         await AppStorage.setItem('@splityourtrip_device_contacts_name_map', JSON.stringify(nameMap));
       } catch {}
 
+      if (!active()) return;
       mappedContacts.sort((a, b) => a.name.localeCompare(b.name));
 
       // Also ensure active contacts reflect the user's saved phone contact names immediately
       const currentContacts = get().contacts;
       const updatedContacts = currentContacts.map(c => {
-        const phone = c.cleanPhone || normalizePhone(c.phoneNumber);
-        const savedContactName = phone ? deviceContactNamesByPhone.get(phone) : null;
+        const savedContactName = getContactNameByPhone(c.phoneNumber || c.cleanPhone);
         if (savedContactName && savedContactName !== c.name) {
           return { ...c, name: savedContactName };
         }
@@ -658,6 +586,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
         lastSyncedAt: new Date().toISOString(),
       });
     } catch (err: any) {
+      if (!active()) return;
       console.log('Error initializing device contacts:', err?.message);
       set({ deviceContacts: [], isLoading: false });
     }
@@ -703,8 +632,10 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
     isRegistered?: boolean
   ) => {
     const cleanPhone = normalizePhone(phoneNumber);
-    const existingIndex = get().contacts.findIndex(
-      c => (cleanPhone && c.cleanPhone === cleanPhone) || (profileId && c.profileId === profileId)
+    const existingIndex = get().contacts.findIndex(c => profileId
+      ? (c.profileId || c.id) === profileId
+      : !c.profileId && c.id.startsWith('manual_') && !!cleanPhone &&
+        contactPhone(c.phoneNumber || c.cleanPhone) === contactPhone(phoneNumber)
     );
 
     let updated: FriendContact[];
@@ -725,7 +656,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
       updated[existingIndex] = targetContact;
     } else {
       targetContact = {
-        id: `manual_${Date.now()}`,
+        id: `manual_${Date.now()}_${++manualSequence}`,
         name: name.trim(),
         phoneNumber: phoneNumber?.trim(),
         cleanPhone,

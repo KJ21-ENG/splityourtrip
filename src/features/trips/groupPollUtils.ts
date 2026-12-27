@@ -272,3 +272,10 @@ export function pollsToTripMessages(groupId: string, items: ChatPoll[]): TripMes
     })
   );
 }
+
+// A question can be reused or edited. Never use its text as a storage key.
+export function postedPollId(rows: {id:string;question:string}[], title:string, before?: {id:string}[]) {
+  const known = new Set(before?.map(row => row.id));
+  const matches = rows.filter(row => row.question === title && !known.has(row.id));
+  return matches.length === 1 ? matches[0].id : undefined;
+}

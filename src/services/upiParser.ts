@@ -20,6 +20,8 @@ export interface ParsedPayment {
     | 'bank_upi'
     | 'unknown';
   amountPaise?: number;
+  /** Unresolved readings, original digits first. No usable amount until reviewed. */
+  amountChoicesPaise?: readonly [number, number];
   alternativeAmountPaise?: number;
   rupeeOcrMisreadDetected?: boolean;
   rupeeOcrReason?: string;
@@ -320,8 +322,10 @@ export const extractAmountCandidatesFromSlice = (
     if (floatVal >= 2020 && floatVal <= 2035 && !rawStr.includes('.')) {
       continue;
     }
-    // Exclude 6-digit Indian PIN codes (100000 - 999999) if there are no decimals
-    if (floatVal >= 100000 && floatVal <= 999999 && !rawStr.includes('.')) {
+    // A six-digit PIN has no grouping. Check the original text because OCR
+    // normalization may insert commas into an unformatted number ending in 000.
+    if (floatVal >= 100000 && floatVal <= 999999 && !rawStr.includes('.') &&
+        !(/^(?:\d,\d{2}|\d{3}),\d{3}$/.test(rawStr) && isolated.includes(rawStr))) {
       continue;
     }
     // Exclude 10-digit mobile phone numbers
@@ -378,15 +382,14 @@ function columnTotal(lines: string[], totalIndex: number): number | undefined {
 
 export interface RupeeOcrDisambiguation {
   isMisread: boolean;
+  requiresReview?: boolean;
   correctedPaise?: number;
   alternativePaise?: number;
   reason?: string;
   confidence: number;
 }
 
-// A currency prefix or properly placed comma keeps the number intact unless subtotal math corroborates
-// a duplicate glyph. For unprefixed bare 7xxx/2xxx UPI payment numbers without a comma after the first digit,
-// either correct the obvious >= 1,000 missing-comma glyph misread or flag ambiguity so cloud/Vision can verify.
+// A leading 7 or 2 alone is insufficient evidence to delete a digit.
 export function detectRupeeOcrConfusion(
   amountPaise: number,
   lines: string[],
@@ -405,13 +408,17 @@ export function detectRupeeOcrConfusion(
   if (subtotal) {
     const [base] = extractAmountCandidatesFromSlice(subtotal);
     if (base) {
-      let due = base.paise;
+      let due: number | undefined = base.paise;
       for (const line of lines) {
         if (!/\b(?:[cis]?gst|vat|tax|service charge|discount)\b/i.test(line)) continue;
         const [adjustment] = extractAmountCandidatesFromSlice(line);
-        if (!adjustment) return { isMisread: false, confidence: 1 };
+        if (!adjustment) {
+          due = undefined;
+          break;
+        }
         due += /discount/i.test(line) ? -adjustment.paise : adjustment.paise;
       }
+      if (due === amountPaise) return { isMisread: false, confidence: 1 };
       if (due === alternativePaise) {
         return {
           isMisread: true,
@@ -424,20 +431,17 @@ export function detectRupeeOcrConfusion(
     }
   }
 
-  const rupeeVal = amountPaise / 100;
-  const intRupeesStr = String(Math.floor(rupeeVal));
-  const tailInt = intRupeesStr.slice(1);
-  const commaAfterLeadRe = new RegExp(`(?:^|[^\\d])${lead},\\d{3}`);
-  const hasCommaAfterLead = commaAfterLeadRe.test(normalizedText);
-  const escapedTail = tailInt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const explicitCurrencyBeforeTokenRe = new RegExp(
-    `(?:[₹\\u20B9$€£•·]|\\b(?:rs\\.?|inr))[^\\S\\r\\n]*${lead},?${escapedTail}(?:\\.\\d{1,2})?\\b`,
-    'i'
-  );
-  const hasExplicitCurrency = lines.some(l => explicitCurrencyBeforeTokenRe.test(l));
-
-  if (hasExplicitCurrency || hasCommaAfterLead) {
-    return { isMisread: false, confidence: 1 };
+  // Match the actual amount, including its paise, using the same grouping rules
+  // as extraction. An unrelated price elsewhere must not protect this token.
+  const markedAmount = /(?:[₹$€£¥✓✔•·]|\b(?:rs\.?|inr))\s*(?=\d)/gi;
+  for (const line of lines) {
+    for (const marker of line.matchAll(markedAmount)) {
+      const [candidate] = extractAmountCandidatesFromSlice(line.slice(marker.index! + marker[0].length));
+      if (candidate?.paise === amountPaise) return { isMisread: false, confidence: 1 };
+    }
+    if (extractAmountCandidatesFromSlice(line).some(
+      candidate => candidate.paise === amountPaise && /^[27],(?:\d{2},)*\d{3}(?:\.\d{1,2})?$/.test(candidate.raw)
+    )) return { isMisread: false, confidence: 1 };
   }
 
   const isUpiPayment =
@@ -446,16 +450,14 @@ export function detectRupeeOcrConfusion(
       normalizedText
     );
 
-  // On Indian UPI payment screenshots, amounts >= 1,000 always use a comma or explicit currency glyph.
-  // An unprefixed 4+ digit amount like 7500 or 2500 (or 71,200 / 21,200) without a comma after the first digit
-  // strongly indicates the ₹ symbol was misread as 7 or 2.
-  if (isUpiPayment && rupeeVal >= 1000 && alternativePaise >= 1000) {
+  const standalone = /^[27][\d,]{3,}(?:\.\d{1,2})?$/.test(normalizedText);
+  if ((isUpiPayment || standalone) && amountPaise >= 100000 && alternativePaise >= 1000) {
     return {
-      isMisread: true,
-      correctedPaise: alternativePaise,
-      alternativePaise: amountPaise,
-      reason: `Rupee symbol (₹) likely read as ${lead}`,
-      confidence: 0.78,
+      isMisread: false,
+      requiresReview: true,
+      alternativePaise,
+      reason: `The first ${lead} could be a digit or the rupee symbol`,
+      confidence: 0,
     };
   }
 
@@ -626,7 +628,7 @@ export function parseUpiReceipt(text: string): ParsedPayment {
 
   // A1. Highest Priority: Explicit "Paid to / Payment to / Transfer to / Sent to / Paying to"
   const explicitPaidToRegex =
-    /(?:^|[\s|•\-])(?:Pa(?:id|yid|ld)\s*(?:successfully\s*)?to|Money\s*sent\s*to|Payment\s*to|Transfer(?:red)?\s*to|Sent\s*to|Paying\s*to|Pay\s*to)\b\s*[:\-]?\s*(.*)$/i;
+    /(?:^|[\s|•\-])(?:Pa(?:id|yid|ld)\s*(?:successfully\s*)?(?:(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d{1,2})?\s+)?to|Money\s*sent\s*to|Payment\s*to|Transfer(?:red)?\s*to|Sent\s*to|Paying\s*to|Pay\s*to)\b\s*[:\-]?\s*(.*)$/i;
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(explicitPaidToRegex);
     if (m) {
@@ -1102,9 +1104,17 @@ export function parseUpiReceipt(text: string): ParsedPayment {
   // 4.5 RUPEE SYMBOL (₹) OCR MISREAD DISAMBIGUATION
   // -------------------------------------------------------------
   let alternativeAmountPaise: number | undefined;
+  let amountChoicesPaise: ParsedPayment['amountChoicesPaise'];
   let rupeeOcrMisreadDetected = false;
   let rupeeOcrReason: string | undefined;
 
+  // A bare number alone can supply review choices, never a confirmed payment.
+  if (!amountPaise && /^[27]\d{3,4}$/.test(normalized)) {
+    const [candidate] = extractAmountCandidatesFromSlice(normalized);
+    if (candidate && detectRupeeOcrConfusion(candidate.paise, lines, normalized, app).requiresReview) {
+      amountPaise = candidate.paise;
+    }
+  }
   if (amountPaise) {
     const disambiguation = detectRupeeOcrConfusion(amountPaise, lines, normalized, app);
     if (disambiguation.isMisread && disambiguation.correctedPaise) {
@@ -1117,6 +1127,10 @@ export function parseUpiReceipt(text: string): ParsedPayment {
       alternativeAmountPaise = disambiguation.alternativePaise;
       rupeeOcrReason = disambiguation.reason;
       amountConfidence = Math.min(amountConfidence, disambiguation.confidence);
+      if (disambiguation.requiresReview) {
+        amountChoicesPaise = [amountPaise, alternativeAmountPaise];
+        amountPaise = undefined;
+      }
     }
   }
 
@@ -1167,6 +1181,7 @@ export function parseUpiReceipt(text: string): ParsedPayment {
   return {
     app,
     amountPaise,
+    amountChoicesPaise,
     alternativeAmountPaise,
     rupeeOcrMisreadDetected,
     rupeeOcrReason,
