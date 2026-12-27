@@ -41,6 +41,7 @@ import {
 import { AppStorage } from '../../../src/lib/storage';
 import { generateSettlementWhatsAppMessage } from '../../../src/services/shareMessage';
 import { calculateSettlement } from '../../../src/services/settle';
+import { isSpending, spendingTotal } from '../../../src/services/spending';
 import { expenseCardSplit } from '../../../src/services/split';
 import { formatCurrencyAmount } from '../../../src/services/currency';
 import { theme } from '../../../src/theme/colors';
@@ -217,7 +218,8 @@ export default function TripInfoScreen() {
 
   const activeExpenses = expenses.filter(e => !e.is_paused && (e as any).status !== 'paused' && !e.is_disputed);
   const pausedExpenses = expenses.filter(e => e.is_paused || (e as any).status === 'paused' || e.is_disputed);
-  const totalSpentPaise = activeExpenses.reduce((sum, e) => sum + e.amount, 0);
+  const totalSpentPaise = spendingTotal(activeExpenses);
+  const spendingCount = expenses.filter(isSpending).length;
 
   const isFriendSplit = ledgerKind(trip) === 'friend_split';
   const viewer = findMyMember(members, user?.id, currentUserPhone);
@@ -225,9 +227,12 @@ export default function TripInfoScreen() {
   const cleanFriendName = isFriendSplit
     ? friendMemberObj?.display_name || trip.name.replace(/^split with\s+/i, '').trim() || 'Friend'
     : trip.name;
-  const friendNetPaise = isFriendSplit
-    ? computeBalances(id,members,expenses).find(b=>b.member_id===viewer?.id)?.net_balance ?? 0
-    : 0;
+  const viewerBalance = isFriendSplit
+    ? computeBalances(id,members,expenses).find(b=>b.member_id===viewer?.id)
+    : undefined;
+  const friendNetPaise = viewerBalance?.net_balance ?? 0;
+  const repaidByViewer = viewerBalance?.total_repaid ?? 0;
+  const repaidToViewer = viewerBalance?.total_received ?? 0;
   const friendSharedExpenses = React.useMemo(()=>isFriendSplit && viewer
     ? normalizeExpensesForTrip(expenses,members).map(exp=>{
         const isMine=exp.paid_by===viewer.id;
@@ -253,9 +258,7 @@ export default function TripInfoScreen() {
     return effectiveExpenses;
   }, [expenseSubFilter, activeEffectiveExpenses, pausedEffectiveExpenses, effectiveExpenses]);
 
-  const effectiveTotalSpentPaise = isFriendSplit
-    ? activeEffectiveExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
-    : activeExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const effectiveTotalSpentPaise = spendingTotal(activeEffectiveExpenses);
 
   const effectiveMembers = React.useMemo(() => {
     if (!isFriendSplit) return members;
@@ -282,12 +285,10 @@ export default function TripInfoScreen() {
     if (!isFriendSplit) return balances;
     const myDirectMember = effectiveMembers[0];
     const friendDirectMember = effectiveMembers[1];
-    const myPaid = friendSharedExpenses
-      .filter(e => !e.is_paused && !e.is_disputed && (e.isMine || e.payerName === 'You'))
-      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-    const friendPaid = friendSharedExpenses
-      .filter(e => !e.is_paused && !e.is_disputed && !e.isMine && e.payerName !== 'You')
-      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    const myPaid = spendingTotal(friendSharedExpenses
+      .filter(e => !e.is_paused && !e.is_disputed && (e.isMine || e.payerName === 'You')));
+    const friendPaid = spendingTotal(friendSharedExpenses
+      .filter(e => !e.is_paused && !e.is_disputed && !e.isMine && e.payerName !== 'You'));
 
     return [
       {
@@ -297,6 +298,8 @@ export default function TripInfoScreen() {
         display_name: 'You',
         total_paid: myPaid,
         total_share: 0,
+        total_repaid: repaidByViewer,
+        total_received: repaidToViewer,
         net_balance: friendNetPaise,
         is_guest: false,
       },
@@ -307,11 +310,13 @@ export default function TripInfoScreen() {
         display_name: cleanFriendName,
         total_paid: friendPaid,
         total_share: 0,
+        total_repaid: repaidToViewer,
+        total_received: repaidByViewer,
         net_balance: -friendNetPaise,
         is_guest: Boolean(friendDirectMember?.is_guest ?? friendMemberObj?.is_guest),
       },
     ];
-  }, [isFriendSplit, balances, effectiveMembers, friendSharedExpenses, id, user?.id, friendNetPaise, friendMemberObj, cleanFriendName]);
+  }, [isFriendSplit, balances, effectiveMembers, friendSharedExpenses, id, user?.id, friendNetPaise, repaidByViewer, repaidToViewer, friendMemberObj, cleanFriendName]);
 
   const effectiveSettlements = React.useMemo(() => {
     if (!isFriendSplit) return settlements;
@@ -713,7 +718,7 @@ export default function TripInfoScreen() {
       : friendNetPaise > 0
       ? `${cleanFriendName} owes you ${formatCurrencyAmount(friendNetPaise, trip.currency)}`
       : 'All settled up'
-    : `${members.length} ${members.length === 1 ? 'member' : 'members'} • ${expenses.length} ${expenses.length === 1 ? 'expense' : 'expenses'} • Total ${formatCurrencyAmount(totalSpentPaise, trip.currency)}`;
+    : `${members.length} ${members.length === 1 ? 'member' : 'members'} • ${spendingCount} ${spendingCount === 1 ? 'expense' : 'expenses'} • Total ${formatCurrencyAmount(totalSpentPaise, trip.currency)}`;
 
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
@@ -1591,6 +1596,8 @@ export default function TripInfoScreen() {
                   <Text style={[styles.balanceSub, { color: colors.textSecondary }]}>
                     Paid {formatCurrencyAmount(b.total_paid, trip.currency)} • Share{' '}
                     {formatCurrencyAmount(b.total_share, trip.currency)}
+                    {b.total_repaid > 0 && ` • Repaid ${formatCurrencyAmount(b.total_repaid, trip.currency)}`}
+                    {b.total_received > 0 && ` • Received ${formatCurrencyAmount(b.total_received, trip.currency)}`}
                   </Text>
                 </View>
 

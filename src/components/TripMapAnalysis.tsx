@@ -11,6 +11,7 @@ import { useRouter } from 'expo-router';
 import { useTheme } from '../theme/useThemeStore';
 import { useResponsive } from '../theme/responsive';
 import { formatCurrencyAmount } from '../services/currency';
+import { isSpending, spendingTotal } from '../services/spending';
 import LocationMapView, { MapPolyline } from './LocationMapView';
 import PrivateImage from './PrivateImage';
 import TripRoutePlanner from './TripRoutePlanner';
@@ -87,7 +88,7 @@ interface ExpensePinGroup {
 
 export default function TripMapAnalysis({
   trip,
-  expenses,
+  expenses: tripExpenses,
   memberNamesMap,
   onUpdateRouteStops,
   canEditRoute = true,
@@ -102,6 +103,7 @@ export default function TripMapAnalysis({
   const [showRouteEditor, setShowRouteEditor] = useState(false);
 
   const stops = useMemo(() => normalizeRouteStops(trip.route_stops || []), [trip.route_stops]);
+  const expenses = useMemo(() => tripExpenses.filter(isSpending), [tripExpenses]);
   const analysis = useMemo(
     () => analyzeRouteExpenses(stops, expenses),
     [stops, expenses]
@@ -109,9 +111,8 @@ export default function TripMapAnalysis({
 
   const totalTripSpentPaise = useMemo(
     () =>
-      expenses
-        .filter(e => !e.is_paused && e.status !== 'paused' && !e.is_disputed)
-        .reduce((sum, e) => sum + (Number(e.amount) || 0), 0),
+      spendingTotal(expenses
+        .filter(e => !e.is_paused && e.status !== 'paused' && !e.is_disputed)),
     [expenses]
   );
 

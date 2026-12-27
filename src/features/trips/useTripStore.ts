@@ -3,6 +3,7 @@ import {
   moveKey, removeMovedSource, saveMove, type ExpenseMove,
 } from '../../services/expenseMove';
 import { linkedSettlement, referencesExpense, messageData, uploadedPaymentProof } from '../../services/settlementLink';
+import { isSpending, spendingTotal } from '../../services/spending';
 import {resolveRoute, syncRoute, type RouteBackend, type RouteChange} from '../../services/routeSync';
 import {cleanBudget, hasBudgetColumn, resolveBudget} from '../../services/tripBudget';
 import {cloudAttachment} from '../../services/mediaPath';
@@ -813,15 +814,17 @@ export function computeBalances(
   // Disputed/paused expenses are frozen and excluded from group debt balances
   const normalizedExps = normalizeExpensesForTrip(expenses, members).filter(e => !e.is_paused && !e.allocationIssue);
   // Credits and shares must come from the same bills, even when every bill is frozen.
-  const effectiveSplits: ExpenseSplit[] = normalizedExps.flatMap(e => e.splits ?? []);
+  // Repayments move the net balance without counting as purchases or shares.
+  const effectiveSplits = normalizedExps.flatMap(e =>
+    (e.splits ?? []).map((split: ExpenseSplit) => ({ split, spending: isSpending(e) })));
 
   const memberBalances: Record<
     string,
-    { paid: number; share: number; member: TripMember }
+    { paid: number; share: number; repaid: number; received: number }
   > = {};
 
   for (const m of members) {
-    memberBalances[m.id] = { paid: 0, share: 0, member: m };
+    memberBalances[m.id] = { paid: 0, share: 0, repaid: 0, received: 0 };
   }
 
   for (const exp of normalizedExps) {
@@ -829,24 +832,24 @@ export function computeBalances(
       m => m.id === exp.paid_by || m.profile_id === exp.paid_by || m.user_id === exp.paid_by
     );
     if (payerMember && memberBalances[payerMember.id]) {
-      memberBalances[payerMember.id].paid += Number(exp.amount) || 0;
+      memberBalances[payerMember.id][isSpending(exp) ? 'paid' : 'repaid'] += Number(exp.amount) || 0;
     }
   }
 
-  for (const sp of effectiveSplits) {
+  for (const { split: sp, spending } of effectiveSplits) {
     const splitMember = members.find(
       m =>
         m.id === sp.member_id ||
         (sp.profile_id && (m.profile_id === sp.profile_id || m.id === sp.profile_id || m.user_id === sp.profile_id))
     );
     if (splitMember && memberBalances[splitMember.id]) {
-      memberBalances[splitMember.id].share += Number(sp.amount) || 0;
+      memberBalances[splitMember.id][spending ? 'share' : 'received'] += Number(sp.amount) || 0;
     }
   }
 
   return members.map(m => {
-    const data = memberBalances[m.id] || { paid: 0, share: 0, member: m };
-    const net = data.paid - data.share;
+    const data = memberBalances[m.id];
+    const net = data.paid - data.share + data.repaid - data.received;
     return {
       trip_id: tripId,
       member_id: m.id,
@@ -857,8 +860,8 @@ export function computeBalances(
       is_guest: Boolean(m.is_guest),
       total_paid: data.paid,
       total_share: data.share,
-      total_repaid: 0,
-      total_received: 0,
+      total_repaid: data.repaid,
+      total_received: data.received,
       net_balance: net,
     };
   });
@@ -5814,8 +5817,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     }
     const tripMembers = get().members.filter(m => !m.trip_id || m.trip_id === tripId);
     const count = Math.max(1, memberCount || tripMembers.length);
-    const tripExpenses = get().expenses.filter(e => (!e.trip_id || e.trip_id === tripId) && e.category !== 'settlement');
-    const spentPaise = tripExpenses.reduce((sum, e) => sum + (e.amount || 0), 0);
+    const tripExpenses = get().expenses.filter(e => !e.trip_id || e.trip_id === tripId);
+    const spentPaise = spendingTotal(tripExpenses);
     const totalBudgetPaise = trip.budget_per_person_paise * count;
     const perPersonSpentPaise = Math.round(spentPaise / count);
     const exceeded = spentPaise > totalBudgetPaise;

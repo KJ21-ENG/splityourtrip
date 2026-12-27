@@ -1,6 +1,7 @@
 import { paidRequestId, paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, requestPaidPaise, reserveClaimResponse } from '../services/paymentClaim';
 import { amountInput } from '../services/receiptAmountReview';
 import { linkedSettlement, messageData } from '../services/settlementLink';
+import { isSpending, spendingTotal } from '../services/spending';
 import {mediaReference} from '../services/mediaPath';
 import {supabaseUrl} from '../lib/supabase';
 import PrivateImage, {useMediaUri,readableMedia,openPrivateMedia} from './PrivateImage';
@@ -563,9 +564,10 @@ export default function ChatView({
     [messages, tripId]
   );
   const totalGroupSpendPaise = useMemo(
-    () => tripExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0),
+    () => spendingTotal(tripExpenses),
     [tripExpenses]
   );
+  const spendingCount = useMemo(() => tripExpenses.filter(isSpending).length, [tripExpenses]);
   const pausedExpenses = useMemo(
     () => tripExpenses.filter(e => e.is_paused || (e as any).status === 'paused' || e.is_disputed),
     [tripExpenses]
@@ -2502,7 +2504,7 @@ export default function ChatView({
   const effectiveSubtitle = isPersonalChat
     ? `Your personal log • ${tripExpenses.length} ${tripExpenses.length === 1 ? 'expense' : 'expenses'}`
     : isGroup
-    ? `${tripMembers.length} ${tripMembers.length === 1 ? 'member' : 'members'} • ${tripExpenses.length} ${tripExpenses.length === 1 ? 'expense' : 'expenses'} • Total ${formatCurrencyAmount(totalGroupSpendPaise, currentTrip?.currency)}`
+    ? `${tripMembers.length} ${tripMembers.length === 1 ? 'member' : 'members'} • ${spendingCount} ${spendingCount === 1 ? 'expense' : 'expenses'} • Total ${formatCurrencyAmount(totalGroupSpendPaise, currentTrip?.currency)}`
     : displayPhone && displayPhone !== 'Linked Contact'
     ? `${displayPhone} • Split Your Trip`
     : !isGuestFriend
@@ -5644,7 +5646,7 @@ export default function ChatView({
                       Expenses
                     </Text>
                     <Text style={[styles.sidebarMenuSub, { color: colors.textSecondary }]}>
-                      {tripExpenses.length} {tripExpenses.length === 1 ? 'bill' : 'bills'} • Total{' '}
+                      {spendingCount} {spendingCount === 1 ? 'bill' : 'bills'} • Total{' '}
                       {formatCurrencyAmount(totalGroupSpendPaise, currentTrip?.currency)}
                     </Text>
                   </View>
