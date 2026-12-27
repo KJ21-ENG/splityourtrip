@@ -50,6 +50,23 @@ export function buildUpiUrl(params: {
   return `upi://pay?${queryParts.join('&')}`;
 }
 
+// UPI links can only carry rupees and the app has no exchange rates. Check the
+// ledger itself, so no caller can send another currency's number as INR.
+export function checkUpiCurrency(tripId: string): boolean {
+  const { trips, activeTrip, expenses } = useTripStore.getState();
+  const trip = trips.find(t => t.id === tripId) ?? (activeTrip?.id === tripId ? activeTrip : undefined);
+  const foreign = [trip?.currency, ...expenses.filter(e => e.trip_id === tripId).map(e => e.currency)]
+    .find(code => code && code.toUpperCase() !== 'INR');
+  if (trip && !foreign) return true;
+  Alert.alert(
+    'UPI payment unavailable',
+    foreign
+      ? `UPI can only send Indian rupees (INR), but this balance includes ${foreign.toUpperCase()}. Pay another way, then record it as a cash settlement.`
+      : 'Could not confirm the currency of this balance. Open the trip and try again.'
+  );
+  return false;
+}
+
 const STORAGE_KEY = '@splityourtrip_pending_upi_payment';
 let appStateSubscription: any = null;
 
@@ -68,7 +85,6 @@ interface UpiPaymentState {
     toMemberId: string;
     tripId: string;
     tripName?: string;
-    currency?: string;
     requestId?: string;
   }) => Promise<boolean>;
   dismissConfirmModal: () => void;
@@ -137,6 +153,7 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
     const ownerId = useAuthStore.getState().user?.id;
     if (!ownerId || ownerId !== accountId() || get().isSubmitting || !Number.isSafeInteger(params.amountPaise) || params.amountPaise <= 0 ||
         !params.tripId || !params.fromMemberId || !params.toMemberId || params.fromMemberId === params.toMemberId) return false;
+    if (!checkUpiCurrency(params.tripId)) return false;
     const epoch = accountEpoch();
     const pending: PendingUpiPayment = {
       id: generateUUID(),
@@ -149,7 +166,7 @@ export const useUpiPaymentStore = create<UpiPaymentState>((set, get) => ({
       toMemberId: params.toMemberId,
       tripId: params.tripId,
       tripName: params.tripName,
-      currency: params.currency || 'INR',
+      currency: 'INR',
       requestId: params.requestId,
       initiatedAt: Date.now(),
     };

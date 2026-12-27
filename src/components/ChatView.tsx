@@ -93,7 +93,7 @@ import {useGroupPollHistory} from '../features/trips/useGroupPollHistory';
 import GroupPlanningPanel from './GroupPlanningPanel';
 import { StandardBottomSheet } from './StandardBottomSheet';
 import { getFriendSettings } from '../services/friendSettings';
-import { useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
+import { checkUpiCurrency, useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
 import { isTripBlockedBilateral } from '../services/blockService';
 import { expenseCardSplit, splitLabel } from '../services/split';
 import { dedupeDisputeMessages, getMessageDisputeKind } from '../services/disputeMessage';
@@ -2150,6 +2150,7 @@ export default function ChatView({
     }
     const { payer: payerMem, receiver: targetMem } = parties;
     const targetName = targetMem.display_name;
+    if (!checkUpiCurrency(tripId)) return;
 
     setPayModalVisible(false);
 
@@ -2161,7 +2162,6 @@ export default function ChatView({
       toMemberId: targetMem?.id,
       tripId,
       tripName: currentTrip?.name,
-      currency: userCurrency,
       requestId: paidRequestId(payRequest, payerMem, targetMem),
     });
   };
@@ -5223,7 +5223,7 @@ export default function ChatView({
 
         {/* STEP 3: Amount Input */}
         <View style={styles.payInputGroup}>
-          <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount Paid (₹)</Text>
+          <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount Paid ({getCurrencyInfo(userCurrency).symbol})</Text>
           <View
             style={[
               styles.payAmountInputWrapper,
@@ -5442,7 +5442,7 @@ export default function ChatView({
 
             {/* Amount Input */}
             <View style={styles.payInputGroup}>
-              <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount to Receive (₹)</Text>
+              <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount to Receive ({getCurrencyInfo(userCurrency).symbol})</Text>
               <View style={[styles.payAmountInputWrapper, { backgroundColor: isDark ? '#1E293B' : '#F8FAFC', borderColor: colors.border }]}>
                 <Text style={[styles.payCurrencySymbol, { color: colors.primary }]}>{getCurrencyInfo(userCurrency).symbol}</Text>
                 <TextInput
@@ -5471,13 +5471,13 @@ export default function ChatView({
                   style={[styles.quickChip, { backgroundColor: isDark ? '#334155' : '#F1F5F9' }]}
                   onPress={() => setRequestAmountText('200')}
                 >
-                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>₹200</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>{getCurrencyInfo(userCurrency).symbol}200</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
                   style={[styles.quickChip, { backgroundColor: isDark ? '#334155' : '#F1F5F9' }]}
                   onPress={() => setRequestAmountText('500')}
                 >
-                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>₹500</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>{getCurrencyInfo(userCurrency).symbol}500</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -6027,7 +6027,7 @@ export default function ChatView({
                     }}
                   >
                     <Text style={{ fontSize: 14, fontWeight: '700', color: '#D97706', marginRight: 4 }}>
-                      {selectedExpenseForDispute?.currency === 'USD' ? '$' : '₹'}
+                      {getCurrencyInfo(selectedExpenseForDispute?.currency || userCurrency).symbol}
                     </Text>
                     <TextInput
                       style={{ flex: 1, fontSize: 14, color: colors.text, padding: 0 }}

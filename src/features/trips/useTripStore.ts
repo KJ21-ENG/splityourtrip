@@ -3201,7 +3201,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       category: category || 'General',
       payment_mode: paymentMode,
       split_type: splitType,
-      currency: 'INR',
+      currency: (ledger ?? (get().activeTrip?.id === tripId ? get().activeTrip : undefined))?.currency || 'INR',
       date: new Date().toISOString(),
       created_at: new Date().toISOString(),
       location: data.location || null,
@@ -4585,7 +4585,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         if (parsed.text) displayText = parsed.text;
         else if (parsed.type === 'payment_claim' || parsed.type === 'payment_settlement') {
           const amt = Number(parsed.amountPaise || parsed.amount_paise) || 0;
-          displayText = `💸 ${parsed.paymentMode === 'cash' ? '💵 Cash' : '📱 UPI'} Payment: ${formatCurrencyAmount(amt, 'INR')}`;
+          displayText = `💸 ${parsed.paymentMode === 'cash' ? '💵 Cash' : '📱 UPI'} Payment: ${formatCurrencyAmount(amt, get().trips.find(t => t.id === tripId)?.currency)}`;
         }
         if (parsed.expense_id) expId = parsed.expense_id;
         if (parsed.expense_data) expData = parsed.expense_data;

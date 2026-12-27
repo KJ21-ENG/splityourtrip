@@ -654,26 +654,19 @@ export default function TripInfoScreen() {
   const handlePayViaUpi = (
     amountPaise: number,
     receiverName: string,
-    fromMemberId?: string,
-    toMemberId?: string
+    fromMemberId: string,
+    toMemberId: string
   ) => {
-    if (fromMemberId && toMemberId) {
-      const targetMember = members.find(m => m.id === toMemberId);
-      useUpiPaymentStore.getState().startUpiPayment({
-        amountPaise,
-        receiverName,
-        receiverPhone: targetMember?.phone_number,
-        fromMemberId,
-        toMemberId,
-        tripId: id,
-        tripName: trip.name,
-        currency: trip.currency,
-      });
-    } else {
-      const rupees = (amountPaise / 100).toFixed(2);
-      const upiUrl = `upi://pay?pn=${encodeURIComponent(receiverName)}&am=${rupees}&cu=INR`;
-      Linking.openURL(upiUrl).catch(() => {});
-    }
+    const targetMember = members.find(m => m.id === toMemberId);
+    useUpiPaymentStore.getState().startUpiPayment({
+      amountPaise,
+      receiverName,
+      receiverPhone: targetMember?.phone_number,
+      fromMemberId,
+      toMemberId,
+      tripId: id,
+      tripName: trip.name,
+    });
   };
 
   const allCombinedContacts = React.useMemo(
