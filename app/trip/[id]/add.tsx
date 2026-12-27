@@ -27,7 +27,7 @@ import { useAuthStore } from '../../../src/features/auth/useAuthStore';
 import { PaymentMode, SplitType, TripMember } from '../../../src/types/database';
 import { theme } from '../../../src/theme/colors';
 import { useTheme } from '../../../src/theme/useThemeStore';
-import { equalInputs, inputPaise, splitExact } from '../../../src/services/split';
+import { distributeRemaining, equalInputs, inputPaise, splitExact } from '../../../src/services/split';
 import { getCurrencyInfo, formatCurrencyAmount } from '../../../src/services/currency';
 import { amountInput, editAmount, ReceiptAmountDraft, reviewAmount } from '../../../src/services/receiptAmountReview';
 import { ReceiptAmountChoices } from '../../../src/components/ReceiptAmountChoices';
@@ -625,8 +625,9 @@ export default function AddExpenseScreen() {
     memberId, shareAmount: inputPaise(customAmounts[memberId] ?? ''),
   }));
   const { valid: isCustomBalanced, diff: remainingCustom } = splitExact(customShares, parsedTotal);
+  const distributedAmounts = distributeRemaining(customAmounts, parsedTotal, selectedParticipants);
   const handleAutoDistributeRemaining = () => {
-    if (parsedTotal > 0) setCustomAmounts(equalAmounts);
+    if (distributedAmounts) setCustomAmounts(distributedAmounts);
   };
 
   const handleCustomAmountChange = (memberId: string, val: string) => {
@@ -1382,7 +1383,12 @@ export default function AddExpenseScreen() {
               </Text>
             </View>
 
-            {!isCustomBalanced && parsedTotal > 0 && (
+            {!isCustomBalanced && parsedTotal > 0 && !distributedAmounts && (
+              <Text style={[styles.distributeHint, { color: colors.textSecondary }]}>
+                Clear the amounts you want to recalculate.
+              </Text>
+            )}
+            {!isCustomBalanced && distributedAmounts && (
               <TouchableOpacity
                 style={[styles.autoDistributeBtn, { backgroundColor: colors.primary }]}
                 onPress={handleAutoDistributeRemaining}
@@ -1686,6 +1692,10 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     flex: 1,
+  },
+  distributeHint: {
+    marginTop: 6,
+    fontSize: 11,
   },
   autoDistributeBtn: {
     marginTop: 8,
