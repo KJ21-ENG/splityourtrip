@@ -4,7 +4,8 @@ alter table public.expenses
   add column if not exists expense_type text;
 alter table public.expense_splits add column if not exists share_type text;
 
--- Apply an offline change only if the rows read before the upload still match.
+-- Every bill edit uses this, online or replayed later, as do replayed deletions.
+-- Apply the change only if the rows read before the upload still match.
 -- Keep the caller's normal trip and expense policies in force.
 create or replace function public.replay_expense_change(
   expected_bill jsonb, expected_splits jsonb, operation text, new_fields jsonb, new_splits jsonb

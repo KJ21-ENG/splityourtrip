@@ -17,7 +17,7 @@ begin
   insert into auth.users(id) values (owner_id), (other_id);
   insert into public.profiles(id) values (owner_id), (other_id) on conflict do nothing;
   insert into public.trips(id, name, created_by, invite_code)
-    values (trip, 'Offline QA', owner_id, left(trip::text, 8));
+    values (trip, 'Bill edit QA', owner_id, left(trip::text, 8));
   insert into public.trip_members(trip_id, profile_id, user_id, role)
     values (trip, owner_id, owner_id, 'admin'), (trip, other_id, other_id, 'member');
   insert into public.expenses(id, trip_id, created_by, paid_by, amount, description, location, attachment_url)
@@ -49,11 +49,22 @@ begin
     raise exception 'Duplicate share IDs should have failed';
   exception when unique_violation then null;
   end;
+  if (select to_jsonb(e) from public.expenses e where id = bill) is distinct from snapshot or
+     (select jsonb_agg(s order by s.id desc) from public.expense_splits s where expense_id = bill)
+       is distinct from splits then
+    raise exception 'Failed split insert changed the bill or its original shares';
+  end if;
   if public.replay_expense_change(snapshot, splits, 'edit', fields, replacement) <> 'synced' then
     raise exception 'Edit failed after rollback';
   end if;
+  -- A second member submits a different edit from the same original snapshot.
+  perform set_config('request.jwt.claim.sub', other_id::text, true), set_config('qa.uid', other_id::text, true);
+  if public.replay_expense_change(snapshot, splits, 'edit', fields || '{"description":"Other edit"}',
+      replacement) is distinct from 'changed' then
+    raise exception 'Stale edit by the second member was not rejected';
+  end if;
   if not exists (select 1 from public.expenses where id = bill and amount = 80000 and paid_by = other_id
-      and location = 'Goa' and attachment_url is null)
+      and description = 'Dinner' and location = 'Goa' and attachment_url is null)
      or (select count(*) from public.expense_splits where expense_id = bill and amount = 40000) <> 2 then
     raise exception 'Bill and shares were not updated together';
   end if;

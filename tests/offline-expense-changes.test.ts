@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { activateAccount, storageKey } from '../src/lib/accountScope';
 import { AppStorage } from '../src/lib/storage';
-import { dropChange } from '../src/services/expenseChanges';
+import { dropChange, isChangeWaiting } from '../src/services/expenseChanges';
 import { computeBalances, deletedExpenseIdsSet, normalizeExpensesForTrip, useTripStore } from '../src/features/trips/useTripStore';
 import type { Expense, TripMember } from '../src/types/database';
 
@@ -72,6 +72,10 @@ async function mockReplay(name: string, args: Row) {
   const fault = mockNet.fail?.(op);
   if (fault === 'refuse') return { data: 'refused', error: null };
   if (fault === 'offline') return offline;
+  // A failing insert aborts the whole RPC. The SQL test exercises the actual rollback.
+  if (operation === 'edit' && mockNet.fail?.('insert expense_splits') === 'refuse') {
+    return { data: null, error: { code: '23505', message: 'Duplicate split ID' } };
+  }
   mockNet.writes.push(op);
   db.expense_splits = db.expense_splits.filter(s => s.expense_id !== row.id);
   if (operation === 'delete') db.expenses = db.expenses.filter(e => e !== row);
@@ -115,6 +119,7 @@ function mockQuery(table: string) {
     ilike: (k: string, v: string) => { where.push(r => String(r[k]).includes(v.replace(/%/g, ''))); return q; },
     update: (v: Row) => { op = 'update'; values = v; return q; },
     insert: (v: Row) => { op = 'insert'; values = v; return q; },
+    upsert: (v: Row) => { op = 'insert'; values = v; return q; },
     delete: () => { op = 'delete'; return q; },
     maybeSingle: () => { single = 'maybe'; return q; },
     single: () => { single = 'one'; return q; },
@@ -275,22 +280,6 @@ describe('an edit saved without a connection', () => {
     // Nothing keeps polling once the queue is empty.
     expect(jest.getTimerCount()).toBe(0);
   });
-
-  test.each(['update expenses', 'delete expense_splits', 'insert expense_splits'])(
-    'finishes after the reply to "%s" is lost', async step => {
-      for (const kind of ['offline', 'lost-reply'] as const) {
-        setServerAmount(60000);
-        await refresh();
-        mockNet.fail = op => op === step ? kind : undefined;
-        expect(await edit()).toBe(true);
-        await refresh();
-        mockNet.fail = undefined;
-        await refresh();
-        expect([onThisPhone(), onRavisPhone()]).toEqual([[40000, -40000], [40000, -40000]]);
-        expect(db.expense_splits.map(s => s.amount)).toEqual([40000, 40000]);
-      }
-      expect(mockNotices).toEqual([]);
-    });
 
   test('never overwrites a newer change by another member, and tells the owner', async () => {
     mockNet.online = false;
@@ -521,6 +510,84 @@ describe('a deletion made without a connection', () => {
     await refresh();
     expect(db.expenses).toHaveLength(1);
     expect(mockNet.writes).toEqual([]);
+  });
+});
+
+describe('online bill edits', () => {
+  test('a rejected replacement split preserves the complete bill and all original allocations', async () => {
+    const before = JSON.parse(JSON.stringify(db));
+    mockNet.fail = op => op === 'insert expense_splits' ? 'refuse' : undefined;
+    expect(await edit(80000, { description: 'New dinner', location: 'Baga' })).toBe(false);
+    expect(db.expenses).toEqual(before.expenses);
+    expect(db.expense_splits).toEqual(before.expense_splits);
+    expect(db.trip_messages).toEqual(before.trip_messages);
+    expect(onThisPhone()).toEqual([30000, -30000]);
+    expect(mockNotices).toHaveLength(1);
+    mockNet.fail = undefined;
+    await refresh();
+    expect(db.expenses).toEqual(before.expenses);
+    expect(db.expense_splits).toEqual(before.expense_splits);
+  });
+
+  test('keeps the other member’s complete edit when they save first', async () => {
+    mockBeforeReplay = () => setServerAmount(70000);
+    expect(await edit(80000)).toBe(false);
+    expect(db.expenses[0].amount).toBe(70000);
+    expect(db.expense_splits.map(s => s.amount)).toEqual([35000, 35000]);
+    expect(mockNet.writes).toEqual([]);
+    expect(onThisPhone()).toEqual([35000, -35000]);
+    expect(mockNotices).toHaveLength(1);
+  });
+
+  test('keeps an edit queued without partial writes if the transaction is unavailable', async () => {
+    mockReplayError = 'PGRST202';
+    expect(await edit()).toBe(true);
+    expect(await isChangeWaiting(bill)).toBe(true);
+    expect(mockNet.writes).toEqual([]);
+    expect(onRavisPhone()).toEqual([30000, -30000]);
+    mockReplayError = undefined;
+    await refresh();
+    expect(onRavisPhone()).toEqual([40000, -40000]);
+    expect(await isChangeWaiting(bill)).toBe(false);
+  });
+
+  test('a bill just added on this phone can be edited twice without a refresh', async () => {
+    // Every edit now checks that nobody else changed the bill. The owner's own
+    // unrefreshed copy, here paid by a guest, must not look like someone else's change.
+    const guest = uuid(7);
+    db.trip_members.push({ id: guest, trip_id: trip, profile_id: null, display_name: 'Dev', role: 'member' });
+    await refresh();
+    const input = {
+      tripId: trip, paidByMemberId: guest, amountPaise: 10000, description: 'Taxi', category: 'Travel',
+      paymentMode: 'cash' as const, splitType: 'equal' as const, participantMemberIds: [asha, ravi, guest],
+      notes: 'Airport', location: 'Panaji', userId: mockUser,
+    };
+    expect(await store().addExpense(input)).toBe(true);
+    const id = store().expenses.find(e => e.description === 'Taxi')!.id;
+    for (const amountPaise of [20000, 25000]) {
+      expect(await store().updateExpense({ ...input, expenseId: id, amountPaise, splitType: 'exact', editorName: 'Asha',
+        customSplits: [{ memberId: asha, shareAmount: 5000 }, { memberId: guest, shareAmount: amountPaise - 5000 }],
+      })).toBe(true);
+      expect(db.expenses.find(e => e.id === id)!.amount).toBe(amountPaise);
+      expect(db.expense_splits.filter(s => s.expense_id === id).map(s => s.amount)).toEqual([5000, amountPaise - 5000]);
+    }
+    expect(await isChangeWaiting(id)).toBe(false);
+    expect(mockNotices).toEqual([]);
+  });
+
+  test.each(['offline', 'lost-reply'] as const)('retries the entire edit after %s', async kind => {
+    mockNet.fail = op => op === 'update expenses' ? kind : undefined;
+    expect(await edit()).toBe(true);
+    expect(await isChangeWaiting(bill)).toBe(true);
+    const total = kind === 'offline' ? 60000 : 80000;
+    expect(db.expenses[0].amount).toBe(total);
+    expect(db.expense_splits.map(s => s.amount)).toEqual([total / 2, total / 2]);
+    mockNet.fail = undefined;
+    await refresh();
+    expect(await isChangeWaiting(bill)).toBe(false);
+    expect([onThisPhone(), onRavisPhone()]).toEqual([[40000, -40000], [40000, -40000]]);
+    expect(db.expense_splits.map(s => s.amount)).toEqual([40000, 40000]);
+    expect(mockNotices).toEqual([]);
   });
 });
 

@@ -116,8 +116,8 @@ export async function removeExpenseCards(tripId: string, expenseId: string, know
 const disputeKeys = ['status', 'is_paused', 'is_disputed', 'dispute_reason', 'disputed_by', 'disputed_by_name',
   'disputed_at', 'disputed_amount_paise', 'disputed_date'] as const;
 
-// `direct` is the owner acting on this screen right now. A replay happens later,
-// so it first proves that nobody else changed the bill in between.
+// An immediate delete is already one statement with cascading splits.
+// Every edit, including the first online attempt, must commit the bill and shares together.
 export async function sendChange(change: ExpenseChange, options: {
   direct: boolean;
   members: TripMember[];
@@ -135,9 +135,10 @@ export async function sendChange(change: ExpenseChange, options: {
   };
   try {
     guard();
+    const directDelete = options.direct && change.kind === 'delete';
     let current: Expense | undefined;
     let snapshot: { bill: Expense; splits: ExpenseSplit[] } | undefined;
-    if (!options.direct) {
+    if (!directDelete) {
       const row = await read();
       if (row) {
         const { data, error } = await supabase.from('expense_splits').select('*').eq('expense_id', expenseId);
@@ -182,25 +183,12 @@ export async function sendChange(change: ExpenseChange, options: {
       if (data === 'changed' || data === 'refused') return data;
       if (data === 'missing' && change.kind === 'edit') return 'missing';
       if (data !== 'synced' && data !== 'missing') return 'waiting';
-    } else if (options.direct) {
-      const request = change.kind === 'delete'
-        ? supabase.from('expenses').delete()
-        : supabase.from('expenses').update(fields);
-      const { data, error } = await request.eq('id', expenseId).eq('trip_id', tripId).select('id');
+    } else if (directDelete) {
+      const { data, error } = await supabase.from('expenses').delete()
+        .eq('id', expenseId).eq('trip_id', tripId).select('id');
       guard();
       check(error);
-      if (!data?.length) {
-        if (await read()) return 'refused';
-        if (change.kind === 'edit') return 'missing';
-      }
-      if (change.kind === 'edit') {
-        const cleared = await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
-        guard();
-        check(cleared.error);
-        const added = await supabase.from('expense_splits').insert(change.shares ?? []);
-        guard();
-        check(added.error);
-      }
+      if (!data?.length && await read()) return 'refused';
     }
 
     if (change.kind === 'delete') {
