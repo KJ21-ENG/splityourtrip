@@ -733,10 +733,11 @@ function reportDroppedChange(change: ExpenseChange, outcome: ChangeOutcome) {
 let sendingChanges: Promise<unknown> = Promise.resolve();
 // Resolves to what happened to `own`. A direct send skips the rest of the queue.
 function sendChanges(own?: ExpenseChange, direct = false): Promise<ChangeOutcome | undefined> {
+  const epoch = accountEpoch();
+  const uid = useAuthStore.getState().user?.id;
+  const active = () => epoch === accountEpoch() && uid === useAuthStore.getState().user?.id;
   const run = sendingChanges.then(async () => {
-    const epoch = accountEpoch();
-    const uid = useAuthStore.getState().user?.id;
-    const active = () => epoch === accountEpoch() && uid === useAuthStore.getState().user?.id;
+    if (!active()) return;
     const queue = own && direct ? [own] : Object.values(await readChanges());
     if (!queue.length || !isSupabaseConfigured || !active()) return;
     if (!direct && (!uid || (await supabase.auth.getSession()).data.session?.user.id !== uid)) return;
@@ -754,6 +755,7 @@ function sendChanges(own?: ExpenseChange, direct = false): Promise<ChangeOutcome
       else if (outcome !== 'synced') await unmarkExpenseDeleted(change.expenseId);
       if (!active()) return;
       await dropChange(change.expenseId, change.id);
+      if (!active()) return;
       if (outcome !== 'synced') reportDroppedChange(change, outcome);
     }
     return result;
@@ -3685,6 +3687,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     let permanentAttachmentUri: string | null | undefined = undefined;
     if (data.attachmentUrl !== undefined) {
       permanentAttachmentUri = data.attachmentUrl ? await persistLocalAttachment(data.attachmentUrl) : null;
+      if (epoch !== accountEpoch()) return false;
     }
     const resolvedAttachmentUrl =
       permanentAttachmentUri !== undefined
@@ -3790,7 +3793,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           localFile: !attachmentChanged ? earlier?.localFile
             : resolvedAttachmentUrl && !cloudAttachment(resolvedAttachmentUrl) ? resolvedAttachmentUrl : undefined,
         };
-        await saveChange(change);
+        await saveChange(change, epoch);
       } catch {
         return false;
       }
@@ -3808,11 +3811,13 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     // Persist locally
     try {
       const raw = await AppStorage.getItem(`@splityourtrip_local_details_${tripId}`);
+      if (epoch !== accountEpoch()) return false;
       const details = raw ? JSON.parse(raw) : {};
       details.expenses = newExpenses;
       await AppStorage.setItem(`@splityourtrip_local_details_${tripId}`, JSON.stringify(details));
     } catch {}
 
+    if (epoch !== accountEpoch()) return false;
     const delTripObj = get().trips.find(t => t.id === tripId) || get().activeTrip;
     if (ledgerKind(delTripObj) === 'personal') {
       const newTotal = newExpenses.reduce((sum, e) => sum + (e.amount || 0), 0);
@@ -3885,6 +3890,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         // Update local storage
         try {
           const raw = await AppStorage.getItem(`@splityourtrip_local_details_${tripId}`);
+          if (epoch !== accountEpoch()) return false;
           if (raw) {
             const details = JSON.parse(raw);
             details.messages = newMessages;
@@ -3895,7 +3901,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         // Cloud update if configured. With a saved change, the card follows its bill.
         if (change && isValidUUID(existingMsg.id)) {
           change.card = { id: existingMsg.id, payload: updatedPayload };
-          await saveChange(change).catch(() => {});
+          await saveChange(change, epoch).catch(() => {});
         } else if (isSupabaseConfigured && isValidUUID(existingMsg.id)) {
           try {
             await supabase
@@ -3997,7 +4003,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
               referencesExpense(row, tripId, expenseId)).map(row => row.id),
             settlement: targetExpense.category === 'settlement',
           };
-          await saveChange(change);
+          await saveChange(change, epoch);
         }
       } catch {
         if (!plan) return false;

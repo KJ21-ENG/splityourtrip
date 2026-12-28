@@ -1,5 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { AppStorage } from '../lib/storage';
+import { accountEpoch } from '../lib/accountScope';
 import type { Expense, ExpenseSplit, TripMember } from '../types/database';
 import { uploadExpenseAttachment } from './imageUpload';
 import { durable } from './expenseMove';
@@ -59,18 +60,23 @@ export async function readChanges(): Promise<Changes> {
   return raw ? JSON.parse(raw) : {};
 }
 let writing: Promise<unknown> = Promise.resolve();
-function writeChanges(apply: (all: Changes) => void) {
+function writeChanges(epoch: number, apply: (all: Changes) => void) {
+  // Both the previous writer and the storage read may outlive this account.
+  const guard = () => { if (epoch !== accountEpoch()) throw Error('Storage account changed'); };
   const next = writing.then(async () => {
+    guard();
     const all = await readChanges();
+    guard();
     apply(all);
     await AppStorage.setItem(KEY, JSON.stringify(all), durable);
   });
   writing = next.catch(() => {});
   return next;
 }
-export const saveChange = (change: ExpenseChange) => writeChanges(all => { all[change.expenseId] = change; });
+export const saveChange = (change: ExpenseChange, epoch = accountEpoch()) =>
+  writeChanges(epoch, all => { all[change.expenseId] = change; });
 // A newer change to the same bill must not be dropped with the one just sent.
-export const dropChange = (expenseId: string, id?: string) => writeChanges(all => {
+export const dropChange = (expenseId: string, id?: string) => writeChanges(accountEpoch(), all => {
   if (!id || all[expenseId]?.id === id) delete all[expenseId];
 });
 export const isChangeWaiting = async (expenseId: string) =>
@@ -128,14 +134,18 @@ export async function sendChange(change: ExpenseChange, options: {
     return data?.[0] as Expense | undefined;
   };
   try {
+    guard();
     let current: Expense | undefined;
+    let snapshot: { bill: Expense; splits: ExpenseSplit[] } | undefined;
     if (!options.direct) {
       const row = await read();
       if (row) {
         const { data, error } = await supabase.from('expense_splits').select('*').eq('expense_id', expenseId);
         guard();
         check(error);
-        current = options.normalize([{ ...row, splits: (data ?? []) as ExpenseSplit[] }], options.members)[0];
+        // Compare the stored rows, not the display values normalized to local member IDs.
+        snapshot = { bill: row, splits: (data ?? []) as ExpenseSplit[] };
+        current = options.normalize([{ ...row, splits: snapshot.splits }], options.members)[0];
         const meta = row.merchant_name?.trim().startsWith('{') ? JSON.parse(row.merchant_name) : {};
         const mine = change.editIds.includes(meta.edit_id) ||
           (!!change.createToken && change.createToken === meta.create_token);
@@ -145,54 +155,60 @@ export async function sendChange(change: ExpenseChange, options: {
       } else if (change.kind === 'edit') return 'missing';
     }
 
-    if (change.kind === 'delete') {
-      if (options.direct || current) {
-        // The schema removes the shares with their bill. Deleting them first
-        // would leave an unallocated bill if the second call failed.
-        let request = supabase.from('expenses').delete().eq('id', expenseId).eq('trip_id', tripId);
-        if (current) request = request.eq('amount', current.amount).eq('description', current.description);
-        const { data, error } = await request.select('id');
-        guard();
-        check(error);
-        if (!data?.length && await read()) return 'refused';
-      }
-      await removeExpenseCards(tripId, expenseId, change.messageIds ?? [], !!change.settlement, options.active)
-        .catch(() => {});
-      return 'synced';
-    }
-
     const fields = { ...change.fields };
-    if (current) {
+    if (current && change.kind === 'edit') {
       // An edit never settles or opens a dispute.
       const merchant = JSON.parse(String(fields.merchant_name));
       for (const key of disputeKeys) merchant[key] = current[key];
       fields.merchant_name = JSON.stringify(merchant);
     }
-    if (change.localFile) {
+    if (change.kind === 'edit' && change.localFile) {
       const url = await uploadExpenseAttachment(tripId, expenseId, change.localFile);
       guard();
       // A failed upload returns the local URI. Keep the entire edit queued for retry.
       if (!url?.startsWith('http')) return 'waiting';
       fields.attachment_url = fields.screenshot_path = url;
     }
-    let request = supabase.from('expenses').update(fields).eq('id', expenseId).eq('trip_id', tripId);
-    // Compare in the write itself so an edit made since the read wins.
-    if (current) request = request.eq('amount', current.amount).eq('description', current.description);
-    const { data, error } = await request.select('id');
-    guard();
-    check(error);
-    if (!data?.length) return await read() ? 'refused' : 'missing';
+    if (snapshot) {
+      // The server checks the entire snapshot and writes under the same locks.
+      // Until the migration is available, keep the change queued for retry.
+      const { data, error } = await supabase.rpc('replay_expense_change', {
+        expected_bill: snapshot.bill, expected_splits: snapshot.splits,
+        operation: change.kind, new_fields: fields, new_splits: change.shares ?? [],
+      });
+      guard();
+      if (error?.code === '42883' || error?.code === 'PGRST202') return 'waiting';
+      check(error);
+      if (data === 'changed' || data === 'refused') return data;
+      if (data === 'missing' && change.kind === 'edit') return 'missing';
+      if (data !== 'synced' && data !== 'missing') return 'waiting';
+    } else if (options.direct) {
+      const request = change.kind === 'delete'
+        ? supabase.from('expenses').delete()
+        : supabase.from('expenses').update(fields);
+      const { data, error } = await request.eq('id', expenseId).eq('trip_id', tripId).select('id');
+      guard();
+      check(error);
+      if (!data?.length) {
+        if (await read()) return 'refused';
+        if (change.kind === 'edit') return 'missing';
+      }
+      if (change.kind === 'edit') {
+        const cleared = await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
+        guard();
+        check(cleared.error);
+        const added = await supabase.from('expense_splits').insert(change.shares ?? []);
+        guard();
+        check(added.error);
+      }
+    }
 
-    // The shares have fixed IDs, so repeating this after a lost reply is safe.
-    const cleared = await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
-    guard();
-    check(cleared.error);
-    const added = await supabase.from('expense_splits').insert(change.shares ?? []);
-    guard();
-    check(added.error);
-
-    if (change.card) {
+    if (change.kind === 'delete') {
+      await removeExpenseCards(tripId, expenseId, change.messageIds ?? [], !!change.settlement, options.active)
+        .catch(() => {});
+    } else if (change.card) {
       for (const [table, column] of [['trip_messages', 'message'], ['messages', 'content']] as const) {
+        guard();
         await supabase.from(table).update({ [column]: change.card.payload }).eq('id', change.card.id);
       }
     }

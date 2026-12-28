@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { activateAccount, storageKey } from '../src/lib/accountScope';
 import { AppStorage } from '../src/lib/storage';
+import { dropChange } from '../src/services/expenseChanges';
 import { computeBalances, deletedExpenseIdsSet, normalizeExpensesForTrip, useTripStore } from '../src/features/trips/useTripStore';
 import type { Expense, TripMember } from '../src/types/database';
 
@@ -10,6 +11,9 @@ type Row = Record<string, any>;
 const uuid = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const mockDisk = new Map<string, string>();
 let mockDiskFull: ((key: string) => boolean) | undefined;
+let mockDiskRead: ((key: string) => void) | undefined;
+let mockBeforeReplay: (() => void) | undefined;
+let mockReplayError: string | undefined;
 let mockUser = uuid(1);
 const mockNet: { online: boolean; writes: string[]; fail?: (op: string) => 'refuse' | 'offline' | 'lost-reply' | undefined } =
   { online: true, writes: [] };
@@ -36,7 +40,7 @@ jest.mock('../src/services/imageUpload', () => ({
 jest.mock('../src/services/chatOutboxService', () => ({ chatOutbox: { onMessageSent: jest.fn() } }));
 jest.mock('../src/services/pushNotificationService', () => ({ sendPushNotificationToMembers: async () => {} }));
 jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: async (k: string) => mockDisk.get(k) ?? null,
+  getItem: async (k: string) => { mockDiskRead?.(k); return mockDisk.get(k) ?? null; },
   removeItem: async (k: string) => { mockDisk.delete(k); },
   setItem: async (k: string, v: string) => {
     if (mockDiskFull?.(k)) throw Error('disk full');
@@ -48,10 +52,36 @@ jest.mock('../src/lib/supabase', () => ({
   supabase: {
     auth: { getSession: async () => ({ data: { session: { user: { id: mockUser } } } }) },
     from: (table: string) => mockQuery(table),
+    rpc: (name: string, args: Row) => mockReplay(name, args),
   },
 }));
 
 const offline = { data: null, count: null, error: { message: 'TypeError: Network request failed', code: '' } };
+async function mockReplay(name: string, args: Row) {
+  if (name !== 'replay_expense_change' || !mockNet.online) return offline;
+  if (mockReplayError) return { data: null, error: { code: mockReplayError, message: 'Missing function' } };
+  const { expected_bill, expected_splits, operation, new_fields, new_splits } = args;
+  mockBeforeReplay?.();
+  const row = db.expenses.find(e => e.id === expected_bill.id);
+  if (!row) return { data: 'missing', error: null };
+  const splits = db.expense_splits.filter(s => s.expense_id === row.id);
+  if (JSON.stringify([row, splits]) !== JSON.stringify([expected_bill, expected_splits])) {
+    return { data: 'changed', error: null };
+  }
+  const op = operation === 'edit' ? 'update expenses' : 'delete expenses';
+  const fault = mockNet.fail?.(op);
+  if (fault === 'refuse') return { data: 'refused', error: null };
+  if (fault === 'offline') return offline;
+  mockNet.writes.push(op);
+  db.expense_splits = db.expense_splits.filter(s => s.expense_id !== row.id);
+  if (operation === 'delete') db.expenses = db.expenses.filter(e => e !== row);
+  else {
+    Object.assign(row, new_fields);
+    db.expense_splits.push(...new_splits);
+  }
+  return fault === 'lost-reply' ? offline : { data: 'synced', error: null };
+}
+
 function mockQuery(table: string) {
   const where: Array<(r: Row) => boolean> = [];
   let op = 'select', values: any, single = '';
@@ -140,6 +170,9 @@ beforeEach(async () => {
   mockNotices.length = 0;
   Object.assign(mockNet, { online: true, writes: [], fail: undefined });
   mockDiskFull = undefined;
+  mockDiskRead = undefined;
+  mockBeforeReplay = undefined;
+  mockReplayError = undefined;
   for (const table of Object.keys(db)) delete db[table];
   Object.assign(db, {
     trips: [{ id: trip, name: 'Goa', trip_type: 'trip', created_by: uuid(1) }],
@@ -161,6 +194,31 @@ beforeEach(async () => {
   expect([onThisPhone(), onRavisPhone()]).toEqual([[30000, -30000], [30000, -30000]]);
 });
 afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); });
+
+describe('switching accounts during a queued write', () => {
+  const outbox = '@splityourtrip_expense_changes';
+  test.each([
+    ['edit', 1], ['edit', 2], ['edit', 3], ['delete', 1], ['delete', 2],
+  ])('never saves the %s to the next account during read %i', async (kind, switchAt) => {
+    mockNet.online = false;
+    let reads = 0;
+    mockDiskRead = k => {
+      if (!k.endsWith(outbox) || ++reads !== switchAt) return;
+      mockUser = uuid(9);
+      activateAccount(mockUser);
+    };
+    expect(await (kind === 'edit' ? edit() : remove())).toBe(false);
+    expect(mockUser).toBe(uuid(9));
+    expect(mockDisk.has(storageKey(outbox)!)).toBe(false);
+  });
+
+  test('a removal waiting for its turn cannot clear the next account’s queue', async () => {
+    const removing = dropChange(bill);
+    activateAccount(uuid(9));
+    await expect(removing).rejects.toThrow('Storage account changed');
+    expect(mockDisk.has(storageKey(outbox)!)).toBe(false);
+  });
+});
 
 describe('an edit saved without a connection', () => {
   test.each([['reopening the trip', refresh], ['refreshing the directory', directory]])(
@@ -249,6 +307,55 @@ describe('an edit saved without a connection', () => {
     // Editing again on top of their version works.
     expect(await edit(75000)).toBe(true);
     expect(onRavisPhone()).toEqual([37500, -37500]);
+  });
+
+  test('keeps a payer change made during receipt upload even when the amount and description match', async () => {
+    mockNet.online = false;
+    await edit(80000, { attachmentUrl: 'file:///photo.jpg' });
+    mockNet.fail = op => {
+      if (op === 'upload') {
+        db.expenses[0].paid_by = uuid(9);
+        db.expenses[0].merchant_name = JSON.stringify({ payer_id: ravi });
+      }
+      return undefined;
+    };
+    mockNet.online = true;
+    await refresh();
+    expect(db.expenses[0]).toMatchObject({ amount: 60000, paid_by: uuid(9) });
+    expect([onThisPhone(), onRavisPhone()]).toEqual([[-30000, 30000], [-30000, 30000]]);
+    expect(mockNet.writes).toEqual([]);
+    expect(mockNotices).toHaveLength(1);
+  });
+
+  test.each(['PGRST202', '42883'])('keeps the edit queued until the replay migration is available (%s)', async code => {
+    mockNet.online = false;
+    await edit();
+    mockNet.online = true;
+    mockReplayError = code;
+    await refresh();
+    expect(mockNet.writes).toEqual([]);
+    expect(cached().expenses[0]).toMatchObject({ syncState: 'edited', amount: 80000 });
+    mockReplayError = undefined;
+    await refresh();
+    expect(onRavisPhone()).toEqual([40000, -40000]);
+    expect(mockNotices).toEqual([]);
+  });
+
+  test.each(['edit', 'delete'])('rejects a stale %s if only the shares changed after the read', async kind => {
+    mockNet.online = false;
+    await (kind === 'edit' ? edit() : remove());
+    mockBeforeReplay = () => {
+      db.expense_splits[0].amount = 20000;
+      db.expense_splits[1].amount = 40000;
+    };
+    mockNet.online = true;
+    await refresh();
+    expect(db.expenses[0].amount).toBe(60000);
+    expect(db.expense_splits.map(s => s.amount)).toEqual([20000, 40000]);
+    expect(db.trip_messages).toHaveLength(1);
+    expect(mockNet.writes).toEqual([]);
+    expect(mockNotices).toHaveLength(1);
+    expect(onThisPhone()).toEqual(onRavisPhone());
   });
 
   test('does not recreate a bill another member deleted', async () => {

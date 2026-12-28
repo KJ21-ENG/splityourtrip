@@ -4299,7 +4299,12 @@ export default function ChatView({
                       <Ionicons name="cash" size={20} color={colors.primary} />
                     </View>
                     <View style={{ flex: 1, marginLeft: 10 }}>
-                      <Text style={[styles.settleCardTitle, { color: colors.text }]}>
+                      <Text
+                        style={[styles.settleCardTitle, { color: colors.text }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.72}
+                      >
                         Payment Request: {amtStr}
                       </Text>
                       <Text style={[styles.settleCardSub, { color: colors.textSecondary }]}>
@@ -4314,15 +4319,21 @@ export default function ChatView({
                     </Text>
                   ) : null}
 
-                  {!isPaid && (paid > 0 || pending > 0) ? (
-                    <Text style={[styles.settleNoteText, { color: colors.textSecondary }]}>
-                      {[
-                        paid > 0 && `${formatCurrencyAmount(paid, userCurrency)} paid`,
-                        pending > 0 && `${formatCurrencyAmount(pending, userCurrency)} awaiting acceptance`,
-                        remaining > 0 && `${formatCurrencyAmount(remaining, userCurrency)} left`,
-                      ].filter(Boolean).join(' · ')}
+                  {!isPaid && (paid > 0 || pending > 0) && ([
+                    [paid, 'paid'],
+                    [pending, 'awaiting acceptance'],
+                    [remaining, 'left'],
+                  ] as const).map(([amount, label]) => amount > 0 && (
+                    <Text
+                      key={label}
+                      style={[styles.settleNoteText, { color: colors.textSecondary }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.72}
+                    >
+                      {formatCurrencyAmount(amount, userCurrency)} {label}
                     </Text>
-                  ) : null}
+                  ))}
 
                   {isPaid ? (
                     <View style={[styles.settleSuccessNotice, { backgroundColor: isDark ? 'rgba(16, 185, 129, 0.1)' : '#ECFDF5' }]}>
